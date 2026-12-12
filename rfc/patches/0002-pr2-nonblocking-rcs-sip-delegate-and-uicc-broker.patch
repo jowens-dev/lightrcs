@@ -1,0 +1,1848 @@
+From c99e216de56d67e6ca30188e3e39526a2ce2539a Mon Sep 17 00:00:00 2001
+From: LightOS RCS Engineering <rcs-rfc@lightrcs.local>
+Date: Fri, 11 Dec 2026 17:34:33 -0500
+Subject: [PATCH 2/4] pr2: add non-blocking RCS SipDelegate, UICC, and MSRP
+ broker IPC
+
+Introduces the non-blocking uid=1000 RCS platform broker IPC contract
+between LightOS (com.lightos, ROLE_SMS holder) and an authorized RCS
+tool, plus pure-Kotlin server-side policy, payload validation, and rate
+limiting seams:
+
+- sdk/shared:
+  * Adds all 9 LightServiceMethod objects and registers all 9 in
+    allMethods: RcsGetSubscriptionInfo, RcsIccAuthenticate (APPTYPE_USIM=2
+    / APPTYPE_ISIM=5, AUTHTYPE_EAP_SIM=128 / AUTHTYPE_EAP_AKA=129),
+    RcsPublishAutoConfig, RcsManageSipDelegate, RcsSendSipMessage (with
+    configVersion: Long), RcsNotifySipMessageReceived,
+    RcsNotifySipMessageReceiveError, RcsCleanupSipSession, and
+    RcsManageMsrpTunnel.
+  * Adds typed PUSH_INSTANCE_LOCAL async event DTOs (RcsLocalEvent and
+    RcsLocalEventCodec) covering sip_delegate_created, sip_config_changed
+    (with REDACTED IMEI default), sip_feature_tags_changed, sip_rx,
+    sip_tx_ack, sip_tx_failed, and sip_delegate_destroyed.
+- sdk/server:
+  * RcsBrokerPolicy: enforces dual capability (CAPABILITY_RCS_MESSAGING)
+    plus host trust authorization on every package in the calling UID,
+    returning LightResult.ErrorCode.NoPermission otherwise.
+  * RcsPayloadValidator: enforces UTF-8 byte limits of headerSection <=
+    14 KiB, contentBase64 <= 48 KiB (decoded raw <= 36 KiB), total Binder
+    JSON <= 64 KiB, challengeBase64 <= 512 B, and parameter invariants
+    returning LightResult.ErrorCode.InvalidParameters.
+  * RcsIccAuthRateLimiter: thread-safe sliding-window cap of 10 calls/min
+    per calling UID returning status=RATE_LIMITED.
+  * RcsBrokerHost / RcsBrokerDispatcher and LightSdkServer host hooks
+    (isRcsCallerAuthorized, rcsBrokerHost, rcsIccAuthRateLimiter) wired
+    into LightSdkService.
+- Unit tests in RcsServiceMethodTest (:sdk:shared:test) and
+  RcsBrokerTest (:sdk:server:test) verify every invariant.
+---
+ .../sdk/server/LightSdkServer.kt              |  24 +
+ .../sdk/server/LightSdkService.kt             |  33 ++
+ .../sdk/server/rcs/RcsBrokerDispatcher.kt     | 179 ++++++
+ .../sdk/server/rcs/RcsBrokerHost.kt           | 109 ++++
+ .../sdk/server/rcs/RcsBrokerPolicy.kt         |  37 ++
+ .../sdk/server/rcs/RcsIccAuthRateLimiter.kt   |  52 ++
+ .../sdk/server/rcs/RcsPayloadValidator.kt     | 214 ++++++++
+ sdk/server/src/test/kotlin/RcsBrokerTest.kt   | 512 ++++++++++++++++++
+ .../sdk/shared/LightServiceMethod.kt          | 184 +++++++
+ .../thelightphone/sdk/shared/RcsLocalEvent.kt | 114 ++++
+ .../sdk/shared/RcsServiceMethodTest.kt        | 220 ++++++++
+ 11 files changed, 1678 insertions(+)
+ create mode 100644 sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerDispatcher.kt
+ create mode 100644 sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerHost.kt
+ create mode 100644 sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerPolicy.kt
+ create mode 100644 sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsIccAuthRateLimiter.kt
+ create mode 100644 sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsPayloadValidator.kt
+ create mode 100644 sdk/server/src/test/kotlin/RcsBrokerTest.kt
+ create mode 100644 sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/RcsLocalEvent.kt
+ create mode 100644 sdk/shared/src/test/kotlin/com/thelightphone/sdk/shared/RcsServiceMethodTest.kt
+
+diff --git a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkServer.kt b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkServer.kt
+index 769801a..4b25425 100644
+--- a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkServer.kt
++++ b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkServer.kt
+@@ -18,6 +18,9 @@ import android.util.Log
+ import com.thelightphone.sdk.digest.sha256Hex
+ import com.thelightphone.sdk.server.backup.BackupCapableTool
+ import com.thelightphone.sdk.server.backup.SmsBackupExclusion
++import com.thelightphone.sdk.server.rcs.RcsBrokerHost
++import com.thelightphone.sdk.server.rcs.RcsIccAuthRateLimiter
++import com.thelightphone.sdk.server.rcs.UnavailableRcsBrokerHost
+ import com.thelightphone.sdk.server.toolmanager.UsbTethering
+ import com.thelightphone.sdk.shared.LightConstants
+ import com.thelightphone.sdk.shared.LightResult
+@@ -317,6 +320,27 @@ object LightSdkServer {
+         LightResult.Error(LightResult.ErrorCode.Unknown, "ReleaseLocationUpdates not configured")
+     }
+ 
++    /**
++     * Second factor of RCS broker authorization (in addition to the generated
++     * [LightConstants.CAPABILITY_RCS_MESSAGING_MARKER] manifest marker). Fail-closed by default:
++     * `com.lightos` overrides this to verify signing certificate SHA-256 + package name against
++     * Light's Trust Bundle RCS allowlist; `sdk/emulator` may override for local testing.
++     *
++     * Settable from enclosing application!! May be run on any thread
++     */
++    var isRcsCallerAuthorized: (callingUid: Int, packageName: String) -> Boolean = { _, _ -> false }
++
++    /**
++     * Host implementation of the non-blocking Android 14 RCS IMS/UICC/MSRP broker.
++     * `com.lightos` (`uid=1000`, `ROLE_SMS` holder) binds `SipDelegateManager`,
++     * `ProvisioningManager`, `TelephonyManager.getIccAuthentication`, and IMS-PDN MSRP loopback
++     * proxying here; `sdk/emulator` injects a deterministic mock host.
++     */
++    @Volatile var rcsBrokerHost: RcsBrokerHost = UnavailableRcsBrokerHost
++
++    /** Sliding-window rate limiter (default 10 calls/min/UID) guarding UICC EAP-AKA/SIM auth. */
++    val rcsIccAuthRateLimiter: RcsIccAuthRateLimiter = RcsIccAuthRateLimiter()
++
+     /**
+      * Whether [LightNotificationListenerService] may bring this tool forward for an alert it
+      * posted. Only asked for allowed tools that declare the alerts capability. The enclosing app
+diff --git a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkService.kt b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkService.kt
+index 370d72d..4a47302 100644
+--- a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkService.kt
++++ b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkService.kt
+@@ -12,6 +12,7 @@ import android.os.Binder
+ import android.os.IBinder
+ import android.os.Parcel
+ import android.util.Log
++import com.thelightphone.sdk.server.rcs.RcsBrokerDispatcher
+ import com.thelightphone.sdk.shared.LightConstants
+ import com.thelightphone.sdk.shared.LightResult
+ import com.thelightphone.sdk.shared.LightServiceMethod
+@@ -25,6 +26,24 @@ class LightSdkService : Service() {
+ 
+     private val settings by lazy { LightSdkServer.provideSdkSettings(this) }
+ 
++    @Suppress("DEPRECATION")
++    private fun hasRcsMessagingCapability(packageName: String): Boolean = try {
++        packageManager.getApplicationInfo(packageName, PackageManager.GET_META_DATA)
++            .metaData?.getBoolean(LightConstants.CAPABILITY_RCS_MESSAGING_MARKER) == true
++    } catch (_: PackageManager.NameNotFoundException) {
++        false
++    }
++
++    private val rcsDispatcher by lazy {
++        RcsBrokerDispatcher(
++            packagesForUid = { uid -> packageManager.getPackagesForUid(uid)?.toList().orEmpty() },
++            hasRcsCapabilityMarker = ::hasRcsMessagingCapability,
++            isTrustedRcsCaller = { uid, pkg -> LightSdkServer.isRcsCallerAuthorized(uid, pkg) },
++            hostProvider = { LightSdkServer.rcsBrokerHost },
++            iccAuthRateLimiter = LightSdkServer.rcsIccAuthRateLimiter,
++        )
++    }
++
+     private fun verifyCallerIsInstalledClient(callingId: Int): Boolean {
+         val clientFilterLevel = settings.clientFilterLevel
+         return LightSdkServer.isCallerAllowed(
+@@ -301,6 +320,20 @@ class LightSdkService : Service() {
+                 )
+             }
+ 
++            LightServiceMethod.RcsGetSubscriptionInfo,
++            LightServiceMethod.RcsIccAuthenticate,
++            LightServiceMethod.RcsPublishAutoConfig,
++            LightServiceMethod.RcsManageSipDelegate,
++            LightServiceMethod.RcsSendSipMessage,
++            LightServiceMethod.RcsNotifySipMessageReceived,
++            LightServiceMethod.RcsNotifySipMessageReceiveError,
++            LightServiceMethod.RcsCleanupSipSession,
++            LightServiceMethod.RcsManageMsrpTunnel -> {
++                val method = allMethods.getValue(methodId)
++                rcsDispatcher.dispatch(callingUid, method, payload)
++                    ?: LightResult.Error(LightResult.ErrorCode.Unknown, "unhandled RCS method: $methodId")
++            }
++
+             null,
+             is LightServiceMethod.CustomServiceMethod<*, *> -> {
+                 // The app that wraps this server may be able to handle custom methods
+diff --git a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerDispatcher.kt b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerDispatcher.kt
+new file mode 100644
+index 0000000..4803072
+--- /dev/null
++++ b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerDispatcher.kt
+@@ -0,0 +1,179 @@
++package com.thelightphone.sdk.server.rcs
++
++import com.thelightphone.sdk.shared.LightResult
++import com.thelightphone.sdk.shared.LightServiceMethod
++
++/**
++ * Pure-Kotlin dispatcher connecting dual authorization ([RcsBrokerPolicy]), payload/size
++ * validation ([RcsPayloadValidator]), UICC sliding-window rate limiting ([RcsIccAuthRateLimiter]),
++ * and host delegation ([RcsBrokerHost]) for all 9 `Rcs*` service methods.
++ */
++class RcsBrokerDispatcher(
++    private val packagesForUid: (callingUid: Int) -> List<String>,
++    private val hasRcsCapabilityMarker: (packageName: String) -> Boolean,
++    private val isTrustedRcsCaller: (callingUid: Int, packageName: String) -> Boolean,
++    private val hostProvider: () -> RcsBrokerHost,
++    private val iccAuthRateLimiter: RcsIccAuthRateLimiter = RcsIccAuthRateLimiter(),
++) {
++    fun dispatch(
++        callingUid: Int,
++        method: LightServiceMethod<*, *>,
++        payload: String?,
++    ): LightResult<String>? {
++        if (!isRcsMethod(method)) return null
++
++        val authError = RcsBrokerPolicy.authorizeOrError(
++            packages = packagesForUid(callingUid),
++            hasRcsCapabilityMarker = hasRcsCapabilityMarker,
++            isTrustedRcsCaller = { pkg -> isTrustedRcsCaller(callingUid, pkg) },
++        )
++        if (authError != null) return authError
++
++        // Reject oversized JSON payloads before invoking kotlinx.serialization.
++        RcsPayloadValidator.validateTotalJsonBytes(payload)?.let { return it }
++
++        val host = hostProvider()
++        return when (method) {
++            LightServiceMethod.RcsGetSubscriptionInfo -> {
++                encodeOutcome(
++                    LightServiceMethod.RcsGetSubscriptionInfo,
++                    host.getSubscriptionInfo(callingUid),
++                )
++            }
++
++            LightServiceMethod.RcsIccAuthenticate -> {
++                val raw = payload ?: return missingPayload()
++                val req = decodeOrInvalid(LightServiceMethod.RcsIccAuthenticate, raw)
++                    ?: return invalidJson()
++                RcsPayloadValidator.validateIccAuthenticate(raw, req)?.let { return it }
++                if (!iccAuthRateLimiter.tryAcquire(callingUid)) {
++                    return LightResult.Success(
++                        LightServiceMethod.RcsIccAuthenticate.encodeResponse(
++                            LightServiceMethod.RcsIccAuthenticate.Response(
++                                responseBase64 = null,
++                                status = LightServiceMethod.RcsIccAuthenticate.STATUS_RATE_LIMITED,
++                            ),
++                        ),
++                    )
++                }
++                encodeOutcome(
++                    LightServiceMethod.RcsIccAuthenticate,
++                    host.iccAuthenticate(callingUid, req),
++                )
++            }
++
++            LightServiceMethod.RcsPublishAutoConfig -> {
++                val raw = payload ?: return missingPayload()
++                val req = decodeOrInvalid(LightServiceMethod.RcsPublishAutoConfig, raw)
++                    ?: return invalidJson()
++                RcsPayloadValidator.validatePublishAutoConfig(raw, req)?.let { return it }
++                encodeOutcome(
++                    LightServiceMethod.RcsPublishAutoConfig,
++                    host.publishAutoConfig(callingUid, req),
++                )
++            }
++
++            LightServiceMethod.RcsManageSipDelegate -> {
++                val raw = payload ?: return missingPayload()
++                val req = decodeOrInvalid(LightServiceMethod.RcsManageSipDelegate, raw)
++                    ?: return invalidJson()
++                RcsPayloadValidator.validateManageSipDelegate(raw, req)?.let { return it }
++                encodeOutcome(
++                    LightServiceMethod.RcsManageSipDelegate,
++                    host.manageSipDelegate(callingUid, req),
++                )
++            }
++
++            LightServiceMethod.RcsSendSipMessage -> {
++                val raw = payload ?: return missingPayload()
++                val req = decodeOrInvalid(LightServiceMethod.RcsSendSipMessage, raw)
++                    ?: return invalidJson()
++                RcsPayloadValidator.validateSendSipMessage(raw, req)?.let { return it }
++                encodeOutcome(
++                    LightServiceMethod.RcsSendSipMessage,
++                    host.sendSipMessage(callingUid, req),
++                )
++            }
++
++            LightServiceMethod.RcsNotifySipMessageReceived -> {
++                val raw = payload ?: return missingPayload()
++                val req = decodeOrInvalid(LightServiceMethod.RcsNotifySipMessageReceived, raw)
++                    ?: return invalidJson()
++                RcsPayloadValidator.validateNotifySipMessageReceived(raw, req)?.let { return it }
++                encodeOutcome(
++                    LightServiceMethod.RcsNotifySipMessageReceived,
++                    host.notifySipMessageReceived(callingUid, req),
++                )
++            }
++
++            LightServiceMethod.RcsNotifySipMessageReceiveError -> {
++                val raw = payload ?: return missingPayload()
++                val req = decodeOrInvalid(LightServiceMethod.RcsNotifySipMessageReceiveError, raw)
++                    ?: return invalidJson()
++                RcsPayloadValidator.validateNotifySipMessageReceiveError(raw, req)?.let { return it }
++                encodeOutcome(
++                    LightServiceMethod.RcsNotifySipMessageReceiveError,
++                    host.notifySipMessageReceiveError(callingUid, req),
++                )
++            }
++
++            LightServiceMethod.RcsCleanupSipSession -> {
++                val raw = payload ?: return missingPayload()
++                val req = decodeOrInvalid(LightServiceMethod.RcsCleanupSipSession, raw)
++                    ?: return invalidJson()
++                RcsPayloadValidator.validateCleanupSipSession(raw, req)?.let { return it }
++                encodeOutcome(
++                    LightServiceMethod.RcsCleanupSipSession,
++                    host.cleanupSipSession(callingUid, req),
++                )
++            }
++
++            LightServiceMethod.RcsManageMsrpTunnel -> {
++                val raw = payload ?: return missingPayload()
++                val req = decodeOrInvalid(LightServiceMethod.RcsManageMsrpTunnel, raw)
++                    ?: return invalidJson()
++                RcsPayloadValidator.validateManageMsrpTunnel(raw, req)?.let { return it }
++                encodeOutcome(
++                    LightServiceMethod.RcsManageMsrpTunnel,
++                    host.manageMsrpTunnel(callingUid, req),
++                )
++            }
++
++            else -> null
++        }
++    }
++
++    private fun isRcsMethod(method: LightServiceMethod<*, *>): Boolean =
++        when (method) {
++            LightServiceMethod.RcsGetSubscriptionInfo,
++            LightServiceMethod.RcsIccAuthenticate,
++            LightServiceMethod.RcsPublishAutoConfig,
++            LightServiceMethod.RcsManageSipDelegate,
++            LightServiceMethod.RcsSendSipMessage,
++            LightServiceMethod.RcsNotifySipMessageReceived,
++            LightServiceMethod.RcsNotifySipMessageReceiveError,
++            LightServiceMethod.RcsCleanupSipSession,
++            LightServiceMethod.RcsManageMsrpTunnel -> true
++
++            else -> false
++        }
++
++    private fun <Req, Res> decodeOrInvalid(
++        method: LightServiceMethod<Req, Res>,
++        raw: String,
++    ): Req? = runCatching { method.decodeRequest(raw) }.getOrNull()
++
++    private fun <Req, Res> encodeOutcome(
++        method: LightServiceMethod<Req, Res>,
++        outcome: LightResult<Res>,
++    ): LightResult<String> = when (outcome) {
++        is LightResult.Success -> LightResult.Success(method.encodeResponse(outcome.data))
++        is LightResult.Error -> outcome
++    }
++
++    private fun missingPayload(): LightResult.Error =
++        LightResult.Error(LightResult.ErrorCode.InvalidParameters, "missing request payload")
++
++    private fun invalidJson(): LightResult.Error =
++        LightResult.Error(LightResult.ErrorCode.InvalidParameters, "malformed request JSON")
++}
+diff --git a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerHost.kt b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerHost.kt
+new file mode 100644
+index 0000000..93cf7f3
+--- /dev/null
++++ b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerHost.kt
+@@ -0,0 +1,109 @@
++package com.thelightphone.sdk.server.rcs
++
++import com.thelightphone.sdk.shared.LightResult
++import com.thelightphone.sdk.shared.LightServiceMethod
++
++/**
++ * Host-supplied implementation of privileged Android 14 IMS/UICC/MSRP operations.
++ *
++ * On production LightOS devices (`com.lightos`, `uid=1000`, `ROLE_SMS` holder), this interface
++ * wraps AOSP `SipDelegateManager`, `ProvisioningManager`, `TelephonyManager.getIccAuthentication`,
++ * and `ConnectivityManager.requestNetwork(NET_CAPABILITY_IMS)` for session-mode MSRP loopback
++ * proxying. All long-running IMS operations must enqueue onto an internal executor and return
++ * promptly (< 50 ms) to keep Binder transactions well inside the 5 s client timeout, pushing async
++ * callbacks back via `LightPushDistributor.sendLocalMessage(...)` using `RcsLocalEvent`.
++ *
++ * In `sdk/emulator`, the emulator injects a deterministic mock host without holding `ROLE_SMS`.
++ */
++interface RcsBrokerHost {
++    fun getSubscriptionInfo(
++        callingUid: Int,
++    ): LightResult<LightServiceMethod.RcsGetSubscriptionInfo.Response>
++
++    fun iccAuthenticate(
++        callingUid: Int,
++        request: LightServiceMethod.RcsIccAuthenticate.Request,
++    ): LightResult<LightServiceMethod.RcsIccAuthenticate.Response>
++
++    fun publishAutoConfig(
++        callingUid: Int,
++        request: LightServiceMethod.RcsPublishAutoConfig.Request,
++    ): LightResult<LightServiceMethod.RcsPublishAutoConfig.Response>
++
++    fun manageSipDelegate(
++        callingUid: Int,
++        request: LightServiceMethod.RcsManageSipDelegate.Request,
++    ): LightResult<LightServiceMethod.RcsManageSipDelegate.Response>
++
++    fun sendSipMessage(
++        callingUid: Int,
++        request: LightServiceMethod.RcsSendSipMessage.Request,
++    ): LightResult<LightServiceMethod.RcsSendSipMessage.Response>
++
++    fun notifySipMessageReceived(
++        callingUid: Int,
++        request: LightServiceMethod.RcsNotifySipMessageReceived.Request,
++    ): LightResult<Unit>
++
++    fun notifySipMessageReceiveError(
++        callingUid: Int,
++        request: LightServiceMethod.RcsNotifySipMessageReceiveError.Request,
++    ): LightResult<Unit>
++
++    fun cleanupSipSession(
++        callingUid: Int,
++        request: LightServiceMethod.RcsCleanupSipSession.Request,
++    ): LightResult<Unit>
++
++    fun manageMsrpTunnel(
++        callingUid: Int,
++        request: LightServiceMethod.RcsManageMsrpTunnel.Request,
++    ): LightResult<LightServiceMethod.RcsManageMsrpTunnel.Response>
++}
++
++object UnavailableRcsBrokerHost : RcsBrokerHost {
++    private fun unavailable(method: String): LightResult.Error =
++        LightResult.Error(LightResult.ErrorCode.Unknown, "$method not configured by server")
++
++    override fun getSubscriptionInfo(callingUid: Int) = unavailable("RcsGetSubscriptionInfo")
++
++    override fun iccAuthenticate(
++        callingUid: Int,
++        request: LightServiceMethod.RcsIccAuthenticate.Request,
++    ) = unavailable("RcsIccAuthenticate")
++
++    override fun publishAutoConfig(
++        callingUid: Int,
++        request: LightServiceMethod.RcsPublishAutoConfig.Request,
++    ) = unavailable("RcsPublishAutoConfig")
++
++    override fun manageSipDelegate(
++        callingUid: Int,
++        request: LightServiceMethod.RcsManageSipDelegate.Request,
++    ) = unavailable("RcsManageSipDelegate")
++
++    override fun sendSipMessage(
++        callingUid: Int,
++        request: LightServiceMethod.RcsSendSipMessage.Request,
++    ) = unavailable("RcsSendSipMessage")
++
++    override fun notifySipMessageReceived(
++        callingUid: Int,
++        request: LightServiceMethod.RcsNotifySipMessageReceived.Request,
++    ) = unavailable("RcsNotifySipMessageReceived")
++
++    override fun notifySipMessageReceiveError(
++        callingUid: Int,
++        request: LightServiceMethod.RcsNotifySipMessageReceiveError.Request,
++    ) = unavailable("RcsNotifySipMessageReceiveError")
++
++    override fun cleanupSipSession(
++        callingUid: Int,
++        request: LightServiceMethod.RcsCleanupSipSession.Request,
++    ) = unavailable("RcsCleanupSipSession")
++
++    override fun manageMsrpTunnel(
++        callingUid: Int,
++        request: LightServiceMethod.RcsManageMsrpTunnel.Request,
++    ) = unavailable("RcsManageMsrpTunnel")
++}
+diff --git a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerPolicy.kt b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerPolicy.kt
+new file mode 100644
+index 0000000..6468140
+--- /dev/null
++++ b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerPolicy.kt
+@@ -0,0 +1,37 @@
++package com.thelightphone.sdk.server.rcs
++
++import com.thelightphone.sdk.shared.LightResult
++
++/**
++ * Pure-Kotlin dual-authorization policy for RCS broker IPC calls.
++ *
++ * A calling UID is permitted to invoke `Rcs*` service methods ONLY when:
++ * 1. The UID owns at least one installed package, AND
++ * 2. Every package sharing that UID declares `CAPABILITY_RCS_MESSAGING` in its generated
++ *    manifest metadata, AND
++ * 3. Every package sharing that UID is explicitly authorized by Light's host trust policy
++ *    (signing certificate SHA-256 + package allowlist).
++ */
++object RcsBrokerPolicy {
++    fun isAuthorized(
++        packages: List<String>,
++        hasRcsCapabilityMarker: (packageName: String) -> Boolean,
++        isTrustedRcsCaller: (packageName: String) -> Boolean,
++    ): Boolean =
++        packages.isNotEmpty() &&
++            packages.all { pkg -> hasRcsCapabilityMarker(pkg) && isTrustedRcsCaller(pkg) }
++
++    fun authorizeOrError(
++        packages: List<String>,
++        hasRcsCapabilityMarker: (packageName: String) -> Boolean,
++        isTrustedRcsCaller: (packageName: String) -> Boolean,
++    ): LightResult.Error? =
++        if (isAuthorized(packages, hasRcsCapabilityMarker, isTrustedRcsCaller)) {
++            null
++        } else {
++            LightResult.Error(
++                LightResult.ErrorCode.NoPermission,
++                "caller is not authorized for rcs-messaging",
++            )
++        }
++}
+diff --git a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsIccAuthRateLimiter.kt b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsIccAuthRateLimiter.kt
+new file mode 100644
+index 0000000..a6f038b
+--- /dev/null
++++ b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsIccAuthRateLimiter.kt
+@@ -0,0 +1,52 @@
++package com.thelightphone.sdk.server.rcs
++
++/**
++ * Thread-safe sliding-window rate limiter for [com.thelightphone.sdk.shared.LightServiceMethod.RcsIccAuthenticate].
++ *
++ * Caps UICC EAP-AKA/SIM challenge invocations to at most [maxRequestsPerWindow] (default 10)
++ * per [windowMs] (default 60,000 ms) per calling UID so a buggy or compromised client cannot
++ * exhaust SIM/RIL resources or trigger carrier authentication lockouts.
++ */
++class RcsIccAuthRateLimiter(
++    private val maxRequestsPerWindow: Int = DEFAULT_MAX_REQUESTS_PER_WINDOW,
++    private val windowMs: Long = DEFAULT_WINDOW_MS,
++    private val clockMs: () -> Long = System::currentTimeMillis,
++) {
++    companion object {
++        const val DEFAULT_MAX_REQUESTS_PER_WINDOW: Int = 10
++        const val DEFAULT_WINDOW_MS: Long = 60_000L
++    }
++
++    private val lock = Any()
++    private val timestampsByUid = HashMap<Int, ArrayDeque<Long>>()
++
++    fun tryAcquire(callingUid: Int): Boolean = synchronized(lock) {
++        val now = clockMs()
++        val cutoff = now - windowMs
++        pruneExpired(cutoff)
++
++        val timestamps = timestampsByUid.getOrPut(callingUid) { ArrayDeque() }
++        if (timestamps.size >= maxRequestsPerWindow) {
++            return false
++        }
++        timestamps.addLast(now)
++        true
++    }
++
++    fun reset() = synchronized(lock) {
++        timestampsByUid.clear()
++    }
++
++    private fun pruneExpired(cutoff: Long) {
++        val iterator = timestampsByUid.entries.iterator()
++        while (iterator.hasNext()) {
++            val deque = iterator.next().value
++            while (deque.isNotEmpty() && deque.first() <= cutoff) {
++                deque.removeFirst()
++            }
++            if (deque.isEmpty()) {
++                iterator.remove()
++            }
++        }
++    }
++}
+diff --git a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsPayloadValidator.kt b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsPayloadValidator.kt
+new file mode 100644
+index 0000000..73d2e33
+--- /dev/null
++++ b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsPayloadValidator.kt
+@@ -0,0 +1,214 @@
++package com.thelightphone.sdk.server.rcs
++
++import com.thelightphone.sdk.shared.LightResult
++import com.thelightphone.sdk.shared.LightServiceMethod
++import java.util.Base64
++
++/**
++ * Pure-Kotlin boundary & format validator protecting Android's shared 1 MiB Binder buffer
++ * and AOSP telephony/IMS APIs from oversized or malformed RCS IPC payloads.
++ */
++object RcsPayloadValidator {
++    const val MAX_BINDER_JSON_BYTES: Int = 64 * 1024
++    const val MAX_SIP_HEADER_BYTES: Int = 14 * 1024
++    const val MAX_SIP_CONTENT_BASE64_BYTES: Int = 48 * 1024
++    const val MAX_SIP_CONTENT_RAW_BYTES: Int = 36 * 1024
++    const val MAX_ICC_CHALLENGE_BASE64_BYTES: Int = 512
++    const val MAX_AUTO_CONFIG_XML_BASE64_BYTES: Int = 48 * 1024
++
++    private val ALLOWED_APP_TYPES = setOf(
++        LightServiceMethod.RcsIccAuthenticate.APPTYPE_USIM,
++        LightServiceMethod.RcsIccAuthenticate.APPTYPE_ISIM,
++    )
++    private val ALLOWED_AUTH_TYPES = setOf(
++        LightServiceMethod.RcsIccAuthenticate.AUTHTYPE_EAP_SIM,
++        LightServiceMethod.RcsIccAuthenticate.AUTHTYPE_EAP_AKA,
++    )
++    private val ALLOWED_DELEGATE_ACTIONS = setOf(
++        LightServiceMethod.RcsManageSipDelegate.ACTION_CREATE,
++        LightServiceMethod.RcsManageSipDelegate.ACTION_DESTROY,
++    )
++    private val ALLOWED_TUNNEL_ACTIONS = setOf(
++        LightServiceMethod.RcsManageMsrpTunnel.ACTION_OPEN,
++        LightServiceMethod.RcsManageMsrpTunnel.ACTION_CLOSE,
++    )
++
++    private fun invalid(reason: String): LightResult.Error =
++        LightResult.Error(LightResult.ErrorCode.InvalidParameters, reason)
++
++    fun validateTotalJsonBytes(rawJson: String?): LightResult.Error? {
++        if (rawJson == null) return null
++        val size = rawJson.toByteArray(Charsets.UTF_8).size
++        return if (size > MAX_BINDER_JSON_BYTES) {
++            invalid("IPC JSON payload exceeds $MAX_BINDER_JSON_BYTES bytes (got $size)")
++        } else {
++            null
++        }
++    }
++
++    fun validateIccAuthenticate(
++        rawJson: String,
++        request: LightServiceMethod.RcsIccAuthenticate.Request,
++    ): LightResult.Error? {
++        validateTotalJsonBytes(rawJson)?.let { return it }
++        if (request.subscriptionId < 0) return invalid("subscriptionId must be non-negative")
++        if (request.appType !in ALLOWED_APP_TYPES) {
++            return invalid("unsupported UICC appType: ${request.appType}")
++        }
++        if (request.authType !in ALLOWED_AUTH_TYPES) {
++            return invalid("unsupported UICC authType: ${request.authType}")
++        }
++        if (request.challengeBase64.isBlank()) {
++            return invalid("challengeBase64 must not be blank")
++        }
++        val challengeBytes = request.challengeBase64.toByteArray(Charsets.UTF_8).size
++        if (challengeBytes > MAX_ICC_CHALLENGE_BASE64_BYTES) {
++            return invalid("challengeBase64 exceeds $MAX_ICC_CHALLENGE_BASE64_BYTES bytes")
++        }
++        val decoded = decodeStrictBase64(request.challengeBase64)
++            ?: return invalid("challengeBase64 is not valid Base64")
++        if (decoded.isEmpty()) {
++            return invalid("challengeBase64 decoded to zero bytes")
++        }
++        return null
++    }
++
++    fun validatePublishAutoConfig(
++        rawJson: String,
++        request: LightServiceMethod.RcsPublishAutoConfig.Request,
++    ): LightResult.Error? {
++        validateTotalJsonBytes(rawJson)?.let { return it }
++        if (request.subscriptionId < 0) return invalid("subscriptionId must be non-negative")
++        if (request.rcsVersion.isBlank()) return invalid("rcsVersion must not be blank")
++        if (request.rcsProfile.isBlank()) return invalid("rcsProfile must not be blank")
++        if (request.clientVendor.isBlank()) return invalid("clientVendor must not be blank")
++        if (request.clientVersion.isBlank()) return invalid("clientVersion must not be blank")
++        val xmlB64 = request.autoConfigXmlBase64
++        if (xmlB64 != null) {
++            val xmlB64Bytes = xmlB64.toByteArray(Charsets.UTF_8).size
++            if (xmlB64Bytes > MAX_AUTO_CONFIG_XML_BASE64_BYTES) {
++                return invalid("autoConfigXmlBase64 exceeds $MAX_AUTO_CONFIG_XML_BASE64_BYTES bytes")
++            }
++            if (xmlB64.isNotEmpty() && decodeStrictBase64(xmlB64) == null) {
++                return invalid("autoConfigXmlBase64 is not valid Base64")
++            }
++        }
++        return null
++    }
++
++    fun validateManageSipDelegate(
++        rawJson: String,
++        request: LightServiceMethod.RcsManageSipDelegate.Request,
++    ): LightResult.Error? {
++        validateTotalJsonBytes(rawJson)?.let { return it }
++        if (request.subscriptionId < 0) return invalid("subscriptionId must be non-negative")
++        if (request.action !in ALLOWED_DELEGATE_ACTIONS) {
++            return invalid("invalid SipDelegate action: ${request.action}")
++        }
++        if (request.maxUdpPayloadSizeBytes !in 512..65_535) {
++            return invalid("maxUdpPayloadSizeBytes out of range: ${request.maxUdpPayloadSizeBytes}")
++        }
++        if (request.action == LightServiceMethod.RcsManageSipDelegate.ACTION_CREATE) {
++            if (request.featureTags.isEmpty() || request.featureTags.any { it.isBlank() }) {
++                return invalid("CREATE requires at least one non-blank feature tag")
++            }
++        }
++        return null
++    }
++
++    fun validateSendSipMessage(
++        rawJson: String,
++        request: LightServiceMethod.RcsSendSipMessage.Request,
++    ): LightResult.Error? {
++        validateTotalJsonBytes(rawJson)?.let { return it }
++        if (request.delegateId.isBlank()) return invalid("delegateId must not be blank")
++        if (request.configVersion < 0L) return invalid("configVersion must be non-negative")
++        if (request.transactionId.isBlank()) return invalid("transactionId must not be blank")
++        if (request.startLine.isBlank()) return invalid("startLine must not be blank")
++        if ('\r' in request.startLine || '\n' in request.startLine) {
++            return invalid("startLine must not contain CR/LF")
++        }
++        val headerBytes = request.headerSection.toByteArray(Charsets.UTF_8).size
++        if (headerBytes > MAX_SIP_HEADER_BYTES) {
++            return invalid("headerSection exceeds $MAX_SIP_HEADER_BYTES bytes (got $headerBytes)")
++        }
++        val contentB64Bytes = request.contentBase64.toByteArray(Charsets.UTF_8).size
++        if (contentB64Bytes > MAX_SIP_CONTENT_BASE64_BYTES) {
++            return invalid(
++                "contentBase64 exceeds $MAX_SIP_CONTENT_BASE64_BYTES bytes (got $contentB64Bytes)",
++            )
++        }
++        if (request.contentBase64.isNotEmpty()) {
++            val decoded = decodeStrictBase64(request.contentBase64)
++                ?: return invalid("contentBase64 is not valid Base64")
++            if (decoded.size > MAX_SIP_CONTENT_RAW_BYTES) {
++                return invalid(
++                    "decoded SIP content exceeds $MAX_SIP_CONTENT_RAW_BYTES bytes (got ${decoded.size})",
++                )
++            }
++        }
++        return null
++    }
++
++    fun validateNotifySipMessageReceived(
++        rawJson: String,
++        request: LightServiceMethod.RcsNotifySipMessageReceived.Request,
++    ): LightResult.Error? {
++        validateTotalJsonBytes(rawJson)?.let { return it }
++        if (request.delegateId.isBlank()) return invalid("delegateId must not be blank")
++        if (request.viaTransactionId.isBlank()) return invalid("viaTransactionId must not be blank")
++        return null
++    }
++
++    fun validateNotifySipMessageReceiveError(
++        rawJson: String,
++        request: LightServiceMethod.RcsNotifySipMessageReceiveError.Request,
++    ): LightResult.Error? {
++        validateTotalJsonBytes(rawJson)?.let { return it }
++        if (request.delegateId.isBlank()) return invalid("delegateId must not be blank")
++        if (request.viaTransactionId.isBlank()) return invalid("viaTransactionId must not be blank")
++        return null
++    }
++
++    fun validateCleanupSipSession(
++        rawJson: String,
++        request: LightServiceMethod.RcsCleanupSipSession.Request,
++    ): LightResult.Error? {
++        validateTotalJsonBytes(rawJson)?.let { return it }
++        if (request.delegateId.isBlank()) return invalid("delegateId must not be blank")
++        if (request.callId.isBlank()) return invalid("callId must not be blank")
++        return null
++    }
++
++    fun validateManageMsrpTunnel(
++        rawJson: String,
++        request: LightServiceMethod.RcsManageMsrpTunnel.Request,
++    ): LightResult.Error? {
++        validateTotalJsonBytes(rawJson)?.let { return it }
++        if (request.delegateId.isBlank()) return invalid("delegateId must not be blank")
++        if (request.action !in ALLOWED_TUNNEL_ACTIONS) {
++            return invalid("invalid MSRP tunnel action: ${request.action}")
++        }
++        if (request.action == LightServiceMethod.RcsManageMsrpTunnel.ACTION_OPEN) {
++            if (request.remoteHost.isNullOrBlank()) {
++                return invalid("OPEN requires remoteHost")
++            }
++            val port = request.remotePort
++            if (port == null || port !in 1..65_535) {
++                return invalid("OPEN requires remotePort in 1..65535")
++            }
++        } else {
++            if (request.tunnelId.isNullOrBlank()) {
++                return invalid("CLOSE requires tunnelId")
++            }
++        }
++        return null
++    }
++
++    private fun decodeStrictBase64(value: String): ByteArray? =
++        try {
++            Base64.getDecoder().decode(value)
++        } catch (_: IllegalArgumentException) {
++            null
++        }
++}
+diff --git a/sdk/server/src/test/kotlin/RcsBrokerTest.kt b/sdk/server/src/test/kotlin/RcsBrokerTest.kt
+new file mode 100644
+index 0000000..0785b75
+--- /dev/null
++++ b/sdk/server/src/test/kotlin/RcsBrokerTest.kt
+@@ -0,0 +1,512 @@
++import com.thelightphone.sdk.server.rcs.RcsBrokerDispatcher
++import com.thelightphone.sdk.server.rcs.RcsBrokerHost
++import com.thelightphone.sdk.server.rcs.RcsBrokerPolicy
++import com.thelightphone.sdk.server.rcs.RcsIccAuthRateLimiter
++import com.thelightphone.sdk.server.rcs.RcsPayloadValidator
++import com.thelightphone.sdk.shared.LightResult
++import com.thelightphone.sdk.shared.LightServiceMethod
++import java.util.Base64
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertFalse
++import kotlin.test.assertIs
++import kotlin.test.assertNull
++import kotlin.test.assertTrue
++
++class RcsBrokerTest {
++
++    private class RecordingRcsHost : RcsBrokerHost {
++        val calls = mutableListOf<String>()
++
++        override fun getSubscriptionInfo(callingUid: Int): LightResult<LightServiceMethod.RcsGetSubscriptionInfo.Response> {
++            calls += "RcsGetSubscriptionInfo:$callingUid"
++            return LightResult.Success(
++                LightServiceMethod.RcsGetSubscriptionInfo.Response(
++                    subscriptionId = 1,
++                    msisdnE164 = "+15550100100",
++                    mccMnc = "310410",
++                    carrierId = 1187,
++                    imsSingleRegSupported = true,
++                    acsEntitlementUrl = "https://acs.example.test",
++                    activeImsRegistered = true,
++                ),
++            )
++        }
++
++        override fun iccAuthenticate(
++            callingUid: Int,
++            request: LightServiceMethod.RcsIccAuthenticate.Request,
++        ): LightResult<LightServiceMethod.RcsIccAuthenticate.Response> {
++            calls += "RcsIccAuthenticate:$callingUid:${request.appType}:${request.authType}"
++            return LightResult.Success(
++                LightServiceMethod.RcsIccAuthenticate.Response(
++                    responseBase64 = "AQIDBA==",
++                    status = LightServiceMethod.RcsIccAuthenticate.STATUS_OK,
++                ),
++            )
++        }
++
++        override fun publishAutoConfig(
++            callingUid: Int,
++            request: LightServiceMethod.RcsPublishAutoConfig.Request,
++        ): LightResult<LightServiceMethod.RcsPublishAutoConfig.Response> {
++            calls += "RcsPublishAutoConfig:$callingUid"
++            return LightResult.Success(LightServiceMethod.RcsPublishAutoConfig.Response(accepted = true))
++        }
++
++        override fun manageSipDelegate(
++            callingUid: Int,
++            request: LightServiceMethod.RcsManageSipDelegate.Request,
++        ): LightResult<LightServiceMethod.RcsManageSipDelegate.Response> {
++            calls += "RcsManageSipDelegate:$callingUid:${request.action}"
++            return LightResult.Success(
++                LightServiceMethod.RcsManageSipDelegate.Response(delegateId = "dlg-1", queued = true),
++            )
++        }
++
++        override fun sendSipMessage(
++            callingUid: Int,
++            request: LightServiceMethod.RcsSendSipMessage.Request,
++        ): LightResult<LightServiceMethod.RcsSendSipMessage.Response> {
++            calls += "RcsSendSipMessage:$callingUid:${request.configVersion}"
++            return LightResult.Success(LightServiceMethod.RcsSendSipMessage.Response(queued = true))
++        }
++
++        override fun notifySipMessageReceived(
++            callingUid: Int,
++            request: LightServiceMethod.RcsNotifySipMessageReceived.Request,
++        ): LightResult<Unit> {
++            calls += "RcsNotifySipMessageReceived:$callingUid"
++            return LightResult.Success(Unit)
++        }
++
++        override fun notifySipMessageReceiveError(
++            callingUid: Int,
++            request: LightServiceMethod.RcsNotifySipMessageReceiveError.Request,
++        ): LightResult<Unit> {
++            calls += "RcsNotifySipMessageReceiveError:$callingUid"
++            return LightResult.Success(Unit)
++        }
++
++        override fun cleanupSipSession(
++            callingUid: Int,
++            request: LightServiceMethod.RcsCleanupSipSession.Request,
++        ): LightResult<Unit> {
++            calls += "RcsCleanupSipSession:$callingUid"
++            return LightResult.Success(Unit)
++        }
++
++        override fun manageMsrpTunnel(
++            callingUid: Int,
++            request: LightServiceMethod.RcsManageMsrpTunnel.Request,
++        ): LightResult<LightServiceMethod.RcsManageMsrpTunnel.Response> {
++            calls += "RcsManageMsrpTunnel:$callingUid:${request.action}"
++            return LightResult.Success(
++                LightServiceMethod.RcsManageMsrpTunnel.Response(
++                    tunnelId = "tun-1",
++                    loopbackPort = 40001,
++                    sessionBearerHex = "00".repeat(32),
++                ),
++            )
++        }
++    }
++
++    private fun validRequestPayloads(): List<Pair<LightServiceMethod<*, *>, String>> = listOf(
++        LightServiceMethod.RcsGetSubscriptionInfo to LightServiceMethod.RcsGetSubscriptionInfo.encodeRequest(Unit),
++        LightServiceMethod.RcsIccAuthenticate to LightServiceMethod.RcsIccAuthenticate.encodeRequest(
++            LightServiceMethod.RcsIccAuthenticate.Request(
++                subscriptionId = 1,
++                appType = LightServiceMethod.RcsIccAuthenticate.APPTYPE_ISIM,
++                authType = LightServiceMethod.RcsIccAuthenticate.AUTHTYPE_EAP_AKA,
++                challengeBase64 = Base64.getEncoder().encodeToString(ByteArray(32) { it.toByte() }),
++            ),
++        ),
++        LightServiceMethod.RcsPublishAutoConfig to LightServiceMethod.RcsPublishAutoConfig.encodeRequest(
++            LightServiceMethod.RcsPublishAutoConfig.Request(
++                subscriptionId = 1,
++                rcsVersion = "8.0",
++                rcsProfile = "UP_3.0",
++                clientVendor = "LIGHT",
++                clientVersion = "LightRCS-1.0",
++                autoConfigXmlBase64 = Base64.getEncoder().encodeToString("<wap/>".encodeToByteArray()),
++            ),
++        ),
++        LightServiceMethod.RcsManageSipDelegate to LightServiceMethod.RcsManageSipDelegate.encodeRequest(
++            LightServiceMethod.RcsManageSipDelegate.Request(
++                subscriptionId = 1,
++                action = LightServiceMethod.RcsManageSipDelegate.ACTION_CREATE,
++                featureTags = listOf("+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.oma.cpm.msg\""),
++            ),
++        ),
++        LightServiceMethod.RcsSendSipMessage to LightServiceMethod.RcsSendSipMessage.encodeRequest(
++            LightServiceMethod.RcsSendSipMessage.Request(
++                delegateId = "dlg-1",
++                configVersion = 7L,
++                transactionId = "tx-1",
++                startLine = "MESSAGE sip:+15550100200@ims.example SIP/2.0",
++                headerSection = "Max-Forwards: 70\r\n",
++                contentBase64 = Base64.getEncoder().encodeToString("hello".encodeToByteArray()),
++            ),
++        ),
++        LightServiceMethod.RcsNotifySipMessageReceived to LightServiceMethod.RcsNotifySipMessageReceived.encodeRequest(
++            LightServiceMethod.RcsNotifySipMessageReceived.Request("dlg-1", "via-1"),
++        ),
++        LightServiceMethod.RcsNotifySipMessageReceiveError to LightServiceMethod.RcsNotifySipMessageReceiveError.encodeRequest(
++            LightServiceMethod.RcsNotifySipMessageReceiveError.Request("dlg-1", "via-2", 5),
++        ),
++        LightServiceMethod.RcsCleanupSipSession to LightServiceMethod.RcsCleanupSipSession.encodeRequest(
++            LightServiceMethod.RcsCleanupSipSession.Request("dlg-1", "call-1"),
++        ),
++        LightServiceMethod.RcsManageMsrpTunnel to LightServiceMethod.RcsManageMsrpTunnel.encodeRequest(
++            LightServiceMethod.RcsManageMsrpTunnel.Request(
++                delegateId = "dlg-1",
++                action = LightServiceMethod.RcsManageMsrpTunnel.ACTION_OPEN,
++                remoteHost = "msrp.ims.example",
++                remotePort = 2855,
++            ),
++        ),
++    )
++
++    @Test
++    fun `dual authorization policy requires both capability marker and trust for every package in uid`() {
++        assertTrue(
++            RcsBrokerPolicy.isAuthorized(
++                packages = listOf("io.lightrcs.tool"),
++                hasRcsCapabilityMarker = { it == "io.lightrcs.tool" },
++                isTrustedRcsCaller = { it == "io.lightrcs.tool" },
++            ),
++        )
++        assertFalse(
++            RcsBrokerPolicy.isAuthorized(
++                packages = emptyList(),
++                hasRcsCapabilityMarker = { true },
++                isTrustedRcsCaller = { true },
++            ),
++        )
++        // Has capability marker but NOT trusted
++        assertFalse(
++            RcsBrokerPolicy.isAuthorized(
++                packages = listOf("io.lightrcs.tool"),
++                hasRcsCapabilityMarker = { true },
++                isTrustedRcsCaller = { false },
++            ),
++        )
++        // Trusted but lacks capability marker
++        assertFalse(
++            RcsBrokerPolicy.isAuthorized(
++                packages = listOf("io.lightrcs.tool"),
++                hasRcsCapabilityMarker = { false },
++                isTrustedRcsCaller = { true },
++            ),
++        )
++        // Shared UID with one untrusted package is denied
++        assertFalse(
++            RcsBrokerPolicy.isAuthorized(
++                packages = listOf("io.lightrcs.tool", "com.evil.piggyback"),
++                hasRcsCapabilityMarker = { true },
++                isTrustedRcsCaller = { it == "io.lightrcs.tool" },
++            ),
++        )
++    }
++
++    @Test
++    fun `unauthorized callers receive NoPermission for every single Rcs method`() {
++        val host = RecordingRcsHost()
++        val scenarios = listOf(
++            // Missing capability marker
++            RcsBrokerDispatcher(
++                packagesForUid = { listOf("com.unprivileged.tool") },
++                hasRcsCapabilityMarker = { false },
++                isTrustedRcsCaller = { _, _ -> true },
++                hostProvider = { host },
++            ),
++            // Has capability marker, not trusted
++            RcsBrokerDispatcher(
++                packagesForUid = { listOf("com.untrusted.tool") },
++                hasRcsCapabilityMarker = { true },
++                isTrustedRcsCaller = { _, _ -> false },
++                hostProvider = { host },
++            ),
++            // Empty packages for UID
++            RcsBrokerDispatcher(
++                packagesForUid = { emptyList() },
++                hasRcsCapabilityMarker = { true },
++                isTrustedRcsCaller = { _, _ -> true },
++                hostProvider = { host },
++            ),
++        )
++
++        for (dispatcher in scenarios) {
++            for ((method, payload) in validRequestPayloads()) {
++                val result = dispatcher.dispatch(callingUid = 10_200, method = method, payload = payload)
++                val error = assertIs<LightResult.Error>(result, "Expected error for ${method.id}")
++                assertEquals(LightResult.ErrorCode.NoPermission, error.code, "Method ${method.id}")
++            }
++        }
++        assertTrue(host.calls.isEmpty(), "Host must never be invoked for unauthorized callers")
++    }
++
++    @Test
++    fun `authorized caller dispatches all nine Rcs methods cleanly`() {
++        val host = RecordingRcsHost()
++        val dispatcher = RcsBrokerDispatcher(
++            packagesForUid = { listOf("io.lightrcs.tool") },
++            hasRcsCapabilityMarker = { it == "io.lightrcs.tool" },
++            isTrustedRcsCaller = { _, pkg -> pkg == "io.lightrcs.tool" },
++            hostProvider = { host },
++        )
++
++        for ((method, payload) in validRequestPayloads()) {
++            val result = dispatcher.dispatch(callingUid = 10_123, method = method, payload = payload)
++            assertIs<LightResult.Success<String>>(result, "Expected success for ${method.id}")
++        }
++        assertEquals(9, host.calls.size)
++        // Non-RCS methods return null so LightSdkService handles them normally.
++        assertNull(dispatcher.dispatch(10_123, LightServiceMethod.GetVersion, "{}"))
++    }
++
++    @Test
++    fun `RcsSendSipMessage enforces 14 KiB headers, 48 KiB base64 (36 KiB raw), and 64 KiB total JSON`() {
++        val host = RecordingRcsHost()
++        val dispatcher = RcsBrokerDispatcher(
++            packagesForUid = { listOf("io.lightrcs.tool") },
++            hasRcsCapabilityMarker = { true },
++            isTrustedRcsCaller = { _, _ -> true },
++            hostProvider = { host },
++        )
++
++        // Exact boundary: 14 KiB headers + 36 KiB raw (48 KiB base64) => total JSON <= 64 KiB -> PASS
++        val exactHeaders = "X".repeat(RcsPayloadValidator.MAX_SIP_HEADER_BYTES)
++        val exactRawBody = ByteArray(RcsPayloadValidator.MAX_SIP_CONTENT_RAW_BYTES) { 0x41 }
++        val exactB64Body = Base64.getEncoder().encodeToString(exactRawBody)
++        assertEquals(RcsPayloadValidator.MAX_SIP_CONTENT_BASE64_BYTES, exactB64Body.length)
++
++        val exactReq = LightServiceMethod.RcsSendSipMessage.Request(
++            delegateId = "dlg-1",
++            configVersion = 10L,
++            transactionId = "tx-exact",
++            startLine = "MESSAGE sip:peer@ims.example SIP/2.0",
++            headerSection = exactHeaders,
++            contentBase64 = exactB64Body,
++        )
++        val exactJson = LightServiceMethod.RcsSendSipMessage.encodeRequest(exactReq)
++        assertTrue(exactJson.toByteArray(Charsets.UTF_8).size <= RcsPayloadValidator.MAX_BINDER_JSON_BYTES)
++        assertIs<LightResult.Success<String>>(
++            dispatcher.dispatch(10_123, LightServiceMethod.RcsSendSipMessage, exactJson),
++        )
++
++        // 1. headerSection > 14 KiB (14 KiB + 1 byte) -> InvalidParameters
++        val overHeaderReq = exactReq.copy(
++            headerSection = "X".repeat(RcsPayloadValidator.MAX_SIP_HEADER_BYTES + 1),
++            contentBase64 = "",
++        )
++        val overHeaderRes = dispatcher.dispatch(
++            10_123,
++            LightServiceMethod.RcsSendSipMessage,
++            LightServiceMethod.RcsSendSipMessage.encodeRequest(overHeaderReq),
++        )
++        assertEquals(LightResult.ErrorCode.InvalidParameters, assertIs<LightResult.Error>(overHeaderRes).code)
++
++        // 2. Multi-byte UTF-8 headerSection (fewer chars than 14 KiB, but > 14 KiB UTF-8 bytes) -> InvalidParameters
++        val utf8HeaderReq = exactReq.copy(
++            headerSection = "é".repeat(RcsPayloadValidator.MAX_SIP_HEADER_BYTES / 2 + 1),
++            contentBase64 = "",
++        )
++        val utf8HeaderRes = dispatcher.dispatch(
++            10_123,
++            LightServiceMethod.RcsSendSipMessage,
++            LightServiceMethod.RcsSendSipMessage.encodeRequest(utf8HeaderReq),
++        )
++        assertEquals(LightResult.ErrorCode.InvalidParameters, assertIs<LightResult.Error>(utf8HeaderRes).code)
++
++        // 3. contentBase64 > 48 KiB (36 KiB + 1 raw byte => 48 KiB + 4 base64 bytes) -> InvalidParameters
++        val overBodyReq = exactReq.copy(
++            headerSection = "",
++            contentBase64 = Base64.getEncoder().encodeToString(
++                ByteArray(RcsPayloadValidator.MAX_SIP_CONTENT_RAW_BYTES + 1),
++            ),
++        )
++        val overBodyRes = dispatcher.dispatch(
++            10_123,
++            LightServiceMethod.RcsSendSipMessage,
++            LightServiceMethod.RcsSendSipMessage.encodeRequest(overBodyReq),
++        )
++        assertEquals(LightResult.ErrorCode.InvalidParameters, assertIs<LightResult.Error>(overBodyRes).code)
++
++        // 4. Total JSON > 64 KiB even when headerSection <= 14 KiB and contentBase64 <= 48 KiB -> InvalidParameters
++        val overTotalReq = exactReq.copy(
++            startLine = "MESSAGE sip:" + "a".repeat(2_200) + "@ims.example SIP/2.0",
++        )
++        val overTotalJson = LightServiceMethod.RcsSendSipMessage.encodeRequest(overTotalReq)
++        assertTrue(overTotalJson.toByteArray(Charsets.UTF_8).size > RcsPayloadValidator.MAX_BINDER_JSON_BYTES)
++        val overTotalRes = dispatcher.dispatch(10_123, LightServiceMethod.RcsSendSipMessage, overTotalJson)
++        assertEquals(LightResult.ErrorCode.InvalidParameters, assertIs<LightResult.Error>(overTotalRes).code)
++
++        // 5. Invalid Base64 -> InvalidParameters
++        val badB64Req = exactReq.copy(headerSection = "", contentBase64 = "!!!not-base64!!!")
++        val badB64Res = dispatcher.dispatch(
++            10_123,
++            LightServiceMethod.RcsSendSipMessage,
++            LightServiceMethod.RcsSendSipMessage.encodeRequest(badB64Req),
++        )
++        assertEquals(LightResult.ErrorCode.InvalidParameters, assertIs<LightResult.Error>(badB64Res).code)
++
++        // 6. CR/LF injection in startLine or negative configVersion -> InvalidParameters
++        val crlfReq = exactReq.copy(headerSection = "", contentBase64 = "", startLine = "MESSAGE a\r\nInjected: 1")
++        assertEquals(
++            LightResult.ErrorCode.InvalidParameters,
++            assertIs<LightResult.Error>(
++                dispatcher.dispatch(
++                    10_123,
++                    LightServiceMethod.RcsSendSipMessage,
++                    LightServiceMethod.RcsSendSipMessage.encodeRequest(crlfReq),
++                ),
++            ).code,
++        )
++        val negVerReq = exactReq.copy(headerSection = "", contentBase64 = "", configVersion = -1L)
++        assertEquals(
++            LightResult.ErrorCode.InvalidParameters,
++            assertIs<LightResult.Error>(
++                dispatcher.dispatch(
++                    10_123,
++                    LightServiceMethod.RcsSendSipMessage,
++                    LightServiceMethod.RcsSendSipMessage.encodeRequest(negVerReq),
++                ),
++            ).code,
++        )
++
++        // Only the exact valid request reached the host!
++        assertEquals(1, host.calls.size)
++    }
++
++    @Test
++    fun `RcsIccAuthenticate validates challengeBase64, appType, authType and enforces 10-per-minute sliding window`() {
++        var nowMs = 1_000_000L
++        val limiter = RcsIccAuthRateLimiter(clockMs = { nowMs })
++        val host = RecordingRcsHost()
++        val dispatcher = RcsBrokerDispatcher(
++            packagesForUid = { listOf("io.lightrcs.tool") },
++            hasRcsCapabilityMarker = { true },
++            isTrustedRcsCaller = { _, _ -> true },
++            hostProvider = { host },
++            iccAuthRateLimiter = limiter,
++        )
++
++        // Challenge exactly 512 bytes Base64 (384 raw bytes -> 512 chars) succeeds
++        val maxChallenge = Base64.getEncoder().encodeToString(ByteArray(384) { 0x5A })
++        assertEquals(512, maxChallenge.length)
++        val validUsimReq = LightServiceMethod.RcsIccAuthenticate.Request(
++            subscriptionId = 1,
++            appType = LightServiceMethod.RcsIccAuthenticate.APPTYPE_USIM,
++            authType = LightServiceMethod.RcsIccAuthenticate.AUTHTYPE_EAP_AKA,
++            challengeBase64 = maxChallenge,
++        )
++        val validUsimJson = LightServiceMethod.RcsIccAuthenticate.encodeRequest(validUsimReq)
++
++        // Oversized challenge (516 bytes Base64 > 512) -> InvalidParameters (must not consume quota)
++        val overChallenge = Base64.getEncoder().encodeToString(ByteArray(385) { 0x5A })
++        val overRes = dispatcher.dispatch(
++            10_123,
++            LightServiceMethod.RcsIccAuthenticate,
++            LightServiceMethod.RcsIccAuthenticate.encodeRequest(validUsimReq.copy(challengeBase64 = overChallenge)),
++        )
++        assertEquals(LightResult.ErrorCode.InvalidParameters, assertIs<LightResult.Error>(overRes).code)
++
++        // Invalid appType -> InvalidParameters
++        val badAppType = dispatcher.dispatch(
++            10_123,
++            LightServiceMethod.RcsIccAuthenticate,
++            LightServiceMethod.RcsIccAuthenticate.encodeRequest(validUsimReq.copy(appType = 1)),
++        )
++        assertEquals(LightResult.ErrorCode.InvalidParameters, assertIs<LightResult.Error>(badAppType).code)
++
++        // Invalid authType -> InvalidParameters
++        val badAuthType = dispatcher.dispatch(
++            10_123,
++            LightServiceMethod.RcsIccAuthenticate,
++            LightServiceMethod.RcsIccAuthenticate.encodeRequest(validUsimReq.copy(authType = 99)),
++        )
++        assertEquals(LightResult.ErrorCode.InvalidParameters, assertIs<LightResult.Error>(badAuthType).code)
++
++        // 10 valid calls within 60 s all succeed
++        repeat(10) {
++            val res = assertIs<LightResult.Success<String>>(
++                dispatcher.dispatch(10_123, LightServiceMethod.RcsIccAuthenticate, validUsimJson),
++            )
++            val decoded = LightServiceMethod.RcsIccAuthenticate.decodeResponse(res.data)
++            assertEquals(LightServiceMethod.RcsIccAuthenticate.STATUS_OK, decoded.status)
++        }
++        assertEquals(10, host.calls.size)
++
++        // 11th call at t + 59,999 ms is RATE_LIMITED without hitting host
++        nowMs += 59_999L
++        val throttled = assertIs<LightResult.Success<String>>(
++            dispatcher.dispatch(10_123, LightServiceMethod.RcsIccAuthenticate, validUsimJson),
++        )
++        val throttledDecoded = LightServiceMethod.RcsIccAuthenticate.decodeResponse(throttled.data)
++        assertEquals(LightServiceMethod.RcsIccAuthenticate.STATUS_RATE_LIMITED, throttledDecoded.status)
++        assertNull(throttledDecoded.responseBase64)
++        assertEquals(10, host.calls.size)
++
++        // Different UID is unaffected by UID 10_123's rate limit
++        val otherUid = assertIs<LightResult.Success<String>>(
++            dispatcher.dispatch(10_456, LightServiceMethod.RcsIccAuthenticate, validUsimJson),
++        )
++        assertEquals(
++            LightServiceMethod.RcsIccAuthenticate.STATUS_OK,
++            LightServiceMethod.RcsIccAuthenticate.decodeResponse(otherUid.data).status,
++        )
++        assertEquals(11, host.calls.size)
++
++        // At t + 60,000 ms (1 ms later), the original 10 timestamps expire and UID 10_123 succeeds again
++        nowMs += 1L
++        val recovered = assertIs<LightResult.Success<String>>(
++            dispatcher.dispatch(10_123, LightServiceMethod.RcsIccAuthenticate, validUsimJson),
++        )
++        assertEquals(
++            LightServiceMethod.RcsIccAuthenticate.STATUS_OK,
++            LightServiceMethod.RcsIccAuthenticate.decodeResponse(recovered.data).status,
++        )
++        assertEquals(12, host.calls.size)
++    }
++
++    @Test
++    fun `RcsManageMsrpTunnel validates OPEN and CLOSE parameters`() {
++        val host = RecordingRcsHost()
++        val dispatcher = RcsBrokerDispatcher(
++            packagesForUid = { listOf("io.lightrcs.tool") },
++            hasRcsCapabilityMarker = { true },
++            isTrustedRcsCaller = { _, _ -> true },
++            hostProvider = { host },
++        )
++
++        val missingHost = LightServiceMethod.RcsManageMsrpTunnel.encodeRequest(
++            LightServiceMethod.RcsManageMsrpTunnel.Request(
++                delegateId = "dlg-1",
++                action = LightServiceMethod.RcsManageMsrpTunnel.ACTION_OPEN,
++                remoteHost = null,
++                remotePort = 2855,
++            ),
++        )
++        assertEquals(
++            LightResult.ErrorCode.InvalidParameters,
++            assertIs<LightResult.Error>(
++                dispatcher.dispatch(10_123, LightServiceMethod.RcsManageMsrpTunnel, missingHost),
++            ).code,
++        )
++
++        val missingTunnelIdOnClose = LightServiceMethod.RcsManageMsrpTunnel.encodeRequest(
++            LightServiceMethod.RcsManageMsrpTunnel.Request(
++                delegateId = "dlg-1",
++                action = LightServiceMethod.RcsManageMsrpTunnel.ACTION_CLOSE,
++                tunnelId = "",
++            ),
++        )
++        assertEquals(
++            LightResult.ErrorCode.InvalidParameters,
++            assertIs<LightResult.Error>(
++                dispatcher.dispatch(10_123, LightServiceMethod.RcsManageMsrpTunnel, missingTunnelIdOnClose),
++            ).code,
++        )
++    }
++}
+diff --git a/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/LightServiceMethod.kt b/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/LightServiceMethod.kt
+index c723260..671a697 100644
+--- a/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/LightServiceMethod.kt
++++ b/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/LightServiceMethod.kt
+@@ -206,6 +206,181 @@ sealed interface LightServiceMethod<TRequest, TResponse> {
+         )
+     }
+ 
++    /** 1. Read-only carrier capability & E.164 MSISDN snapshot. NEVER exposes raw IMSI, IMEI, or ICCID. */
++    object RcsGetSubscriptionInfo : LightServiceMethod<Unit, RcsGetSubscriptionInfo.Response> {
++        override val id = "RcsGetSubscriptionInfo"
++        override val requestSerializer = serializer<Unit>()
++        override val responseSerializer = serializer<Response>()
++
++        @Serializable
++        data class Response(
++            val subscriptionId: Int,
++            val msisdnE164: String?,
++            val mccMnc: String,
++            val carrierId: Int,
++            val imsSingleRegSupported: Boolean,
++            val acsEntitlementUrl: String?,
++            val activeImsRegistered: Boolean,
++        )
++    }
++
++    /** 2. Scoped UICC EAP-AKA/SIM challenge proxy (GSMA TS.43 §2.8). Bounded RIL timeout; rate-limited (max 10/min). */
++    object RcsIccAuthenticate : LightServiceMethod<RcsIccAuthenticate.Request, RcsIccAuthenticate.Response> {
++        const val APPTYPE_USIM: Int = 2
++        const val APPTYPE_ISIM: Int = 5
++        const val AUTHTYPE_EAP_SIM: Int = 128
++        const val AUTHTYPE_EAP_AKA: Int = 129
++
++        const val STATUS_OK: String = "OK"
++        const val STATUS_SYNC_FAILURE: String = "SYNC_FAILURE"
++        const val STATUS_UNSUPPORTED: String = "UNSUPPORTED"
++        const val STATUS_RATE_LIMITED: String = "RATE_LIMITED"
++        const val STATUS_TIMEOUT: String = "TIMEOUT"
++
++        override val id = "RcsIccAuthenticate"
++        override val requestSerializer = serializer<Request>()
++        override val responseSerializer = serializer<Response>()
++
++        @Serializable
++        data class Request(
++            val subscriptionId: Int,
++            val appType: Int,
++            val authType: Int,
++            val challengeBase64: String,
++        )
++
++        @Serializable
++        data class Response(
++            val responseBase64: String?,
++            val status: String,
++        )
++    }
++
++    /** 3. Publish RcsClientConfiguration & feed ACS XML into AOSP ProvisioningManager. */
++    object RcsPublishAutoConfig : LightServiceMethod<RcsPublishAutoConfig.Request, RcsPublishAutoConfig.Response> {
++        override val id = "RcsPublishAutoConfig"
++        override val requestSerializer = serializer<Request>()
++        override val responseSerializer = serializer<Response>()
++
++        @Serializable
++        data class Request(
++            val subscriptionId: Int,
++            val rcsVersion: String,
++            val rcsProfile: String,
++            val clientVendor: String,
++            val clientVersion: String,
++            val autoConfigXmlBase64: String?,
++            val isCompressed: Boolean = false,
++        )
++
++        @Serializable
++        data class Response(val accepted: Boolean)
++    }
++
++    /** 4. Non-blocking request to create/destroy an AOSP SipDelegate (lifecycle delivered via PUSH_INSTANCE_LOCAL). */
++    object RcsManageSipDelegate : LightServiceMethod<RcsManageSipDelegate.Request, RcsManageSipDelegate.Response> {
++        const val ACTION_CREATE: String = "CREATE"
++        const val ACTION_DESTROY: String = "DESTROY"
++
++        override val id = "RcsManageSipDelegate"
++        override val requestSerializer = serializer<Request>()
++        override val responseSerializer = serializer<Response>()
++
++        @Serializable
++        data class Request(
++            val subscriptionId: Int,
++            val action: String,
++            val featureTags: List<String>,
++            val maxUdpPayloadSizeBytes: Int = 1300,
++        )
++
++        @Serializable
++        data class Response(
++            val delegateId: String,
++            val queued: Boolean,
++        )
++    }
++
++    /** 5. Non-blocking outbound SIP message (<= 64 KiB total JSON). Ack/fail arrives via PUSH_INSTANCE_LOCAL. */
++    object RcsSendSipMessage : LightServiceMethod<RcsSendSipMessage.Request, RcsSendSipMessage.Response> {
++        override val id = "RcsSendSipMessage"
++        override val requestSerializer = serializer<Request>()
++        override val responseSerializer = serializer<Response>()
++
++        @Serializable
++        data class Request(
++            val delegateId: String,
++            val configVersion: Long,
++            val transactionId: String,
++            val startLine: String,
++            val headerSection: String,
++            val contentBase64: String,
++        )
++
++        @Serializable
++        data class Response(val queued: Boolean)
++    }
++
++    /** 6. Confirm inbound SIP message receipt (wraps SipDelegateConnection.notifyMessageReceived). */
++    object RcsNotifySipMessageReceived : LightServiceMethod<RcsNotifySipMessageReceived.Request, Unit> {
++        override val id = "RcsNotifySipMessageReceived"
++        override val requestSerializer = serializer<Request>()
++        override val responseSerializer = serializer<Unit>()
++
++        @Serializable
++        data class Request(val delegateId: String, val viaTransactionId: String)
++    }
++
++    /** 7. Report inbound SIP decode/processing failure (wraps SipDelegateConnection.notifyMessageReceiveError). */
++    object RcsNotifySipMessageReceiveError : LightServiceMethod<RcsNotifySipMessageReceiveError.Request, Unit> {
++        override val id = "RcsNotifySipMessageReceiveError"
++        override val requestSerializer = serializer<Request>()
++        override val responseSerializer = serializer<Unit>()
++
++        @Serializable
++        data class Request(val delegateId: String, val viaTransactionId: String, val reason: Int)
++    }
++
++    /** 8. Release a terminated SIP dialog (wraps SipDelegateConnection.cleanupSession). */
++    object RcsCleanupSipSession : LightServiceMethod<RcsCleanupSipSession.Request, Unit> {
++        override val id = "RcsCleanupSipSession"
++        override val requestSerializer = serializer<Request>()
++        override val responseSerializer = serializer<Unit>()
++
++        @Serializable
++        data class Request(val delegateId: String, val callId: String)
++    }
++
++    /**
++     * 9. IMS-PDN MSRP Loopback Proxy (required for carrier session-mode MSRP > 1,300 B).
++     * Binds the carrier IMS network via ConnectivityManager.requestNetwork(NET_CAPABILITY_IMS)
++     * in com.lightos and exposes an authenticated 127.0.0.1 ephemeral TLS/TCP tunnel.
++     */
++    object RcsManageMsrpTunnel : LightServiceMethod<RcsManageMsrpTunnel.Request, RcsManageMsrpTunnel.Response> {
++        const val ACTION_OPEN: String = "OPEN"
++        const val ACTION_CLOSE: String = "CLOSE"
++
++        override val id = "RcsManageMsrpTunnel"
++        override val requestSerializer = serializer<Request>()
++        override val responseSerializer = serializer<Response>()
++
++        @Serializable
++        data class Request(
++            val delegateId: String,
++            val action: String,
++            val tunnelId: String? = null,
++            val remoteHost: String? = null,
++            val remotePort: Int? = null,
++        )
++
++        @Serializable
++        data class Response(
++            val tunnelId: String,
++            val loopbackPort: Int? = null,
++            val sessionBearerHex: String? = null,
++        )
++    }
++
+     /**
+      * Base type for tool-defined methods that are not part of [allMethods].
+      * The server routes these through [com.thelightphone.sdk.server.LightSdkServer.customServiceMethodResolver].
+@@ -228,4 +403,13 @@ val allMethods: Map<String, LightServiceMethod<*, *>> = listOf(
+     LightServiceMethod.RequestLocationUpdates,
+     LightServiceMethod.ReleaseLocationUpdates,
+     LightServiceMethod.GetKeyboardPackage,
++    LightServiceMethod.RcsGetSubscriptionInfo,
++    LightServiceMethod.RcsIccAuthenticate,
++    LightServiceMethod.RcsPublishAutoConfig,
++    LightServiceMethod.RcsManageSipDelegate,
++    LightServiceMethod.RcsSendSipMessage,
++    LightServiceMethod.RcsNotifySipMessageReceived,
++    LightServiceMethod.RcsNotifySipMessageReceiveError,
++    LightServiceMethod.RcsCleanupSipSession,
++    LightServiceMethod.RcsManageMsrpTunnel,
+ ).associateBy { it.id }
+diff --git a/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/RcsLocalEvent.kt b/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/RcsLocalEvent.kt
+new file mode 100644
+index 0000000..737cce6
+--- /dev/null
++++ b/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/RcsLocalEvent.kt
+@@ -0,0 +1,114 @@
++package com.thelightphone.sdk.shared
++
++import kotlinx.serialization.ExperimentalSerializationApi
++import kotlinx.serialization.SerialName
++import kotlinx.serialization.Serializable
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.JsonClassDiscriminator
++
++/**
++ * Typed async events pushed from LightOS (`com.lightos`) to an authorized RCS tool over
++ * [LightConstants.PUSH_INSTANCE_LOCAL], mirroring AOSP `DelegateConnectionStateCallback`
++ * and `DelegateConnectionMessageCallback` without blocking Binder threads.
++ */
++@OptIn(ExperimentalSerializationApi::class)
++@Serializable
++@JsonClassDiscriminator("type")
++sealed interface RcsLocalEvent {
++    val delegateId: String
++
++    @Serializable
++    @SerialName("sip_delegate_created")
++    data class SipDelegateCreated(
++        override val delegateId: String,
++    ) : RcsLocalEvent
++
++    @Serializable
++    @SerialName("sip_config_changed")
++    data class SipConfigChanged(
++        override val delegateId: String,
++        val configVersion: Long,
++        val localIp: String,
++        val localPort: Int,
++        val transportType: Int,
++        val homeDomain: String,
++        val imei: String = REDACTED_IMEI,
++        val publicUserId: String,
++        val contactUserParam: String,
++        val serviceRouteHeader: String,
++        val securityVerifyHeader: String,
++        val maxUdpPayloadSize: Int,
++    ) : RcsLocalEvent {
++        companion object {
++            const val REDACTED_IMEI: String = "REDACTED"
++        }
++    }
++
++    @Serializable
++    data class DeniedFeatureTag(
++        val tag: String,
++        val reason: Int,
++    )
++
++    @Serializable
++    @SerialName("sip_feature_tags_changed")
++    data class SipFeatureTagsChanged(
++        override val delegateId: String,
++        val registeredTags: List<String>,
++        val deregisteringTags: List<String>,
++        val deniedTags: List<DeniedFeatureTag>,
++    ) : RcsLocalEvent
++
++    @Serializable
++    @SerialName("sip_rx")
++    data class SipRx(
++        override val delegateId: String,
++        val viaTransactionId: String,
++        val startLine: String,
++        val headers: String,
++        val contentB64: String,
++    ) : RcsLocalEvent
++
++    @Serializable
++    @SerialName("sip_tx_ack")
++    data class SipTxAck(
++        override val delegateId: String,
++        val transactionId: String,
++    ) : RcsLocalEvent
++
++    @Serializable
++    @SerialName("sip_tx_failed")
++    data class SipTxFailed(
++        override val delegateId: String,
++        val transactionId: String,
++        val reason: Int,
++    ) : RcsLocalEvent
++
++    @Serializable
++    @SerialName("sip_delegate_destroyed")
++    data class SipDelegateDestroyed(
++        override val delegateId: String,
++        val reason: Int,
++    ) : RcsLocalEvent
++}
++
++object RcsLocalEventCodec {
++    private val json = Json {
++        ignoreUnknownKeys = true
++        explicitNulls = false
++        encodeDefaults = true
++        classDiscriminator = "type"
++    }
++
++    fun encodeToString(event: RcsLocalEvent): String =
++        json.encodeToString(RcsLocalEvent.serializer(), event)
++
++    fun encode(event: RcsLocalEvent): ByteArray =
++        encodeToString(event).encodeToByteArray()
++
++    fun decodeFromString(payload: String): RcsLocalEvent =
++        json.decodeFromString(RcsLocalEvent.serializer(), payload)
++
++    fun decode(payload: ByteArray): RcsLocalEvent =
++        decodeFromString(payload.decodeToString())
++}
+diff --git a/sdk/shared/src/test/kotlin/com/thelightphone/sdk/shared/RcsServiceMethodTest.kt b/sdk/shared/src/test/kotlin/com/thelightphone/sdk/shared/RcsServiceMethodTest.kt
+new file mode 100644
+index 0000000..4ce1643
+--- /dev/null
++++ b/sdk/shared/src/test/kotlin/com/thelightphone/sdk/shared/RcsServiceMethodTest.kt
+@@ -0,0 +1,220 @@
++package com.thelightphone.sdk.shared
++
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.jsonObject
++import kotlinx.serialization.json.jsonPrimitive
++import kotlin.test.Test
++import kotlin.test.assertContentEquals
++import kotlin.test.assertEquals
++import kotlin.test.assertTrue
++
++class RcsServiceMethodTest {
++
++    @Test
++    fun allNineRcsMethodsAreRegisteredInAllMethods() {
++        val expectedIds = listOf(
++            "RcsGetSubscriptionInfo",
++            "RcsIccAuthenticate",
++            "RcsPublishAutoConfig",
++            "RcsManageSipDelegate",
++            "RcsSendSipMessage",
++            "RcsNotifySipMessageReceived",
++            "RcsNotifySipMessageReceiveError",
++            "RcsCleanupSipSession",
++            "RcsManageMsrpTunnel",
++        )
++
++        for (id in expectedIds) {
++            assertTrue(id in allMethods, "Expected $id in allMethods")
++            assertEquals(id, allMethods.getValue(id).id)
++        }
++    }
++
++    @Test
++    fun rcsMethodPayloadsRoundTripThroughJson() {
++        val subResp = LightServiceMethod.RcsGetSubscriptionInfo.Response(
++            subscriptionId = 1,
++            msisdnE164 = "+15550100100",
++            mccMnc = "310410",
++            carrierId = 1187,
++            imsSingleRegSupported = true,
++            acsEntitlementUrl = "https://entitlement.att.net/rcs",
++            activeImsRegistered = true,
++        )
++        assertEquals(
++            subResp,
++            LightServiceMethod.RcsGetSubscriptionInfo.decodeResponse(
++                LightServiceMethod.RcsGetSubscriptionInfo.encodeResponse(subResp),
++            ),
++        )
++
++        val iccReq = LightServiceMethod.RcsIccAuthenticate.Request(
++            subscriptionId = 1,
++            appType = LightServiceMethod.RcsIccAuthenticate.APPTYPE_ISIM,
++            authType = LightServiceMethod.RcsIccAuthenticate.AUTHTYPE_EAP_AKA,
++            challengeBase64 = "EBESExQVFhcYGRobHB0eHw==",
++        )
++        assertEquals(
++            iccReq,
++            LightServiceMethod.RcsIccAuthenticate.decodeRequest(
++                LightServiceMethod.RcsIccAuthenticate.encodeRequest(iccReq),
++            ),
++        )
++        assertEquals(2, LightServiceMethod.RcsIccAuthenticate.APPTYPE_USIM)
++        assertEquals(5, LightServiceMethod.RcsIccAuthenticate.APPTYPE_ISIM)
++
++        val iccResp = LightServiceMethod.RcsIccAuthenticate.Response(
++            responseBase64 = "AQIDBA==",
++            status = LightServiceMethod.RcsIccAuthenticate.STATUS_OK,
++        )
++        assertEquals(
++            iccResp,
++            LightServiceMethod.RcsIccAuthenticate.decodeResponse(
++                LightServiceMethod.RcsIccAuthenticate.encodeResponse(iccResp),
++            ),
++        )
++
++        val autoConfigReq = LightServiceMethod.RcsPublishAutoConfig.Request(
++            subscriptionId = 1,
++            rcsVersion = "8.0",
++            rcsProfile = "UP_3.0",
++            clientVendor = "LIGHT",
++            clientVersion = "LightRCS-1.0",
++            autoConfigXmlBase64 = "PHdhcC1wcm92aXNpb25pbmdkb2MvPg==",
++        )
++        assertEquals(
++            autoConfigReq,
++            LightServiceMethod.RcsPublishAutoConfig.decodeRequest(
++                LightServiceMethod.RcsPublishAutoConfig.encodeRequest(autoConfigReq),
++            ),
++        )
++
++        val delegateReq = LightServiceMethod.RcsManageSipDelegate.Request(
++            subscriptionId = 1,
++            action = LightServiceMethod.RcsManageSipDelegate.ACTION_CREATE,
++            featureTags = listOf("+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.oma.cpm.session\""),
++        )
++        assertEquals(
++            delegateReq,
++            LightServiceMethod.RcsManageSipDelegate.decodeRequest(
++                LightServiceMethod.RcsManageSipDelegate.encodeRequest(delegateReq),
++            ),
++        )
++
++        val sendReq = LightServiceMethod.RcsSendSipMessage.Request(
++            delegateId = "dlg-1",
++            configVersion = 42L,
++            transactionId = "z9hG4bK-tx-1",
++            startLine = "MESSAGE sip:+15550100200@ims.mnc410.mcc310.3gppnetwork.org SIP/2.0",
++            headerSection = "Via: SIP/2.0/TLS 10.0.0.2:5061;branch=z9hG4bK-tx-1\r\nMax-Forwards: 70\r\n",
++            contentBase64 = "SGVsbG8=",
++        )
++        assertEquals(
++            sendReq,
++            LightServiceMethod.RcsSendSipMessage.decodeRequest(
++                LightServiceMethod.RcsSendSipMessage.encodeRequest(sendReq),
++            ),
++        )
++
++        val rxAck = LightServiceMethod.RcsNotifySipMessageReceived.Request("dlg-1", "z9hG4bK-rx-1")
++        assertEquals(
++            rxAck,
++            LightServiceMethod.RcsNotifySipMessageReceived.decodeRequest(
++                LightServiceMethod.RcsNotifySipMessageReceived.encodeRequest(rxAck),
++            ),
++        )
++
++        val rxErr = LightServiceMethod.RcsNotifySipMessageReceiveError.Request("dlg-1", "z9hG4bK-rx-2", 4)
++        assertEquals(
++            rxErr,
++            LightServiceMethod.RcsNotifySipMessageReceiveError.decodeRequest(
++                LightServiceMethod.RcsNotifySipMessageReceiveError.encodeRequest(rxErr),
++            ),
++        )
++
++        val cleanup = LightServiceMethod.RcsCleanupSipSession.Request("dlg-1", "call-id-1")
++        assertEquals(
++            cleanup,
++            LightServiceMethod.RcsCleanupSipSession.decodeRequest(
++                LightServiceMethod.RcsCleanupSipSession.encodeRequest(cleanup),
++            ),
++        )
++
++        val tunnelReq = LightServiceMethod.RcsManageMsrpTunnel.Request(
++            delegateId = "dlg-1",
++            action = LightServiceMethod.RcsManageMsrpTunnel.ACTION_OPEN,
++            remoteHost = "msrp.ims.mnc410.mcc310.3gppnetwork.org",
++            remotePort = 2855,
++        )
++        assertEquals(
++            tunnelReq,
++            LightServiceMethod.RcsManageMsrpTunnel.decodeRequest(
++                LightServiceMethod.RcsManageMsrpTunnel.encodeRequest(tunnelReq),
++            ),
++        )
++
++        val tunnelResp = LightServiceMethod.RcsManageMsrpTunnel.Response(
++            tunnelId = "tun-99",
++            loopbackPort = 43210,
++            sessionBearerHex = "a".repeat(64),
++        )
++        assertEquals(
++            tunnelResp,
++            LightServiceMethod.RcsManageMsrpTunnel.decodeResponse(
++                LightServiceMethod.RcsManageMsrpTunnel.encodeResponse(tunnelResp),
++            ),
++        )
++    }
++
++    @Test
++    fun allSevenRcsLocalEventsRoundTripWithTypedDiscriminator() {
++        val events: List<Pair<String, RcsLocalEvent>> = listOf(
++            "sip_delegate_created" to RcsLocalEvent.SipDelegateCreated("dlg-1"),
++            "sip_config_changed" to RcsLocalEvent.SipConfigChanged(
++                delegateId = "dlg-1",
++                configVersion = 12L,
++                localIp = "2001:db8::1",
++                localPort = 5060,
++                transportType = 1,
++                homeDomain = "ims.mnc410.mcc310.3gppnetwork.org",
++                publicUserId = "sip:+15550100100@ims.mnc410.mcc310.3gppnetwork.org",
++                contactUserParam = "lightflip",
++                serviceRouteHeader = "<sip:scscf.ims.example;lr>",
++                securityVerifyHeader = "ipsec-3gpp;alg=hmac-sha-1-96",
++                maxUdpPayloadSize = 1300,
++            ),
++            "sip_feature_tags_changed" to RcsLocalEvent.SipFeatureTagsChanged(
++                delegateId = "dlg-1",
++                registeredTags = listOf("+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.oma.cpm.msg\""),
++                deregisteringTags = emptyList(),
++                deniedTags = listOf(RcsLocalEvent.DeniedFeatureTag("+g.gsma.rcs.telephony", 2)),
++            ),
++            "sip_rx" to RcsLocalEvent.SipRx(
++                delegateId = "dlg-1",
++                viaTransactionId = "z9hG4bK-in-1",
++                startLine = "MESSAGE sip:+15550100100@ims.example SIP/2.0",
++                headers = "Content-Type: message/cpim\r\n",
++                contentB64 = "SGVsbG8=",
++            ),
++            "sip_tx_ack" to RcsLocalEvent.SipTxAck("dlg-1", "tx-1"),
++            "sip_tx_failed" to RcsLocalEvent.SipTxFailed("dlg-1", "tx-2", 3),
++            "sip_delegate_destroyed" to RcsLocalEvent.SipDelegateDestroyed("dlg-1", 1),
++        )
++
++        for ((expectedType, event) in events) {
++            val encodedString = RcsLocalEventCodec.encodeToString(event)
++            val jsonObj = Json.parseToJsonElement(encodedString).jsonObject
++            assertEquals(expectedType, jsonObj["type"]?.jsonPrimitive?.content)
++
++            val encodedBytes = RcsLocalEventCodec.encode(event)
++            assertContentEquals(encodedString.encodeToByteArray(), encodedBytes)
++            assertEquals(event, RcsLocalEventCodec.decode(encodedBytes))
++        }
++
++        val configJson = RcsLocalEventCodec.encodeToString(events[1].second)
++        assertEquals(
++            "REDACTED",
++            Json.parseToJsonElement(configJson).jsonObject["imei"]?.jsonPrimitive?.content,
++        )
++    }
++}
+-- 
+2.55.0
+

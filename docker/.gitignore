@@ -1,0 +1,10 @@
+# Generated lab TLS private keys & ephemeral certs (regenerate via ./certs/gen-lab-ca.sh)
+certs/*.key
+certs/*.crt
+certs/*.srl
+certs/*.csr
+certs/lab_ca.txt
+certs/lightrcs-lab-config.json
+*.pyc
+__pycache__/
+peer-bot/target/

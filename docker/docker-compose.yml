@@ -1,0 +1,147 @@
+# LightRCS Local GSMA UP 3.0 + RFC 9420 MLS Testbed
+#
+# Quick start:
+#   1. ./certs/gen-lab-ca.sh
+#   2. docker compose -f docker-compose.yml up -d --build
+#   3. ./scripts/smoke-test.sh
+#
+# Tribunal Erratum #2 note on Kamailio image:
+#   `ghcr.io/kamailio/kamailio-ci:5.8.4-alpine` is verified live on GHCR (`linux/amd64`,
+#   OpenSSL 3 + tls.so + msilo.so + http_client.so + db_text.so + kamcmd).
+#   - Override the tag anytime via `KAMAILIO_IMAGE=ghcr.io/kamailio/kamailio-ci:5.8.6-alpine`
+#     (or `5.8-alpine`) if GHCR ever prunes an older patch tag.
+#   - For native multi-arch (`arm64` / Apple Silicon) without amd64 emulation, run:
+#       docker compose -f docker-compose.yml -f docker-compose.fallback.yml up -d --build
+
+services:
+  push-relay:
+    build:
+      context: ./push-relay
+      dockerfile: Dockerfile
+    container_name: lightrcs-push-relay
+    restart: unless-stopped
+    ports:
+      - "8085:8085/tcp"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8085/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    networks:
+      lightrcs-lab:
+        aliases:
+          - push-relay
+
+  acs-kds-msrp:
+    build:
+      context: ./acs-kds-msrp
+      dockerfile: Dockerfile
+    container_name: lightrcs-acs-kds-msrp
+    restart: unless-stopped
+    ports:
+      - "8443:8443/tcp"
+      - "2855:2855/tcp"
+    environment:
+      LAB_HOME_DOMAIN: ims.lab.local
+      LAB_IMS_HOST: ims.lab.local
+      LAB_ACS_HOST: acs.lab.local
+      LAB_SIP_PORT: "5061"
+      LAB_ACS_PORT: "8443"
+      LAB_MSRP_PORT: "2855"
+      LAB_OTP_CODE: "123456"
+      PUSH_RELAY_URL: http://push-relay:8085
+      TLS_CERT_FILE: /certs/server-fullchain.crt
+      TLS_KEY_FILE: /certs/server.key
+      STRICT_TLS13: "1"
+    volumes:
+      - ./certs:/certs:ro
+    depends_on:
+      push-relay:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--cacert", "/certs/lab_ca.crt", "https://localhost:8443/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 4s
+    networks:
+      lightrcs-lab:
+        aliases:
+          - acs.lab.local
+          - acs-kds-msrp
+
+  kamailio-ims:
+    image: ${KAMAILIO_IMAGE:-ghcr.io/kamailio/kamailio-ci:5.8.4-alpine}
+    platform: ${KAMAILIO_PLATFORM:-linux/amd64}
+    container_name: lightrcs-kamailio-ims
+    restart: unless-stopped
+    ports:
+      - "5061:5061/tcp"
+    command: ["-f", "/etc/kamailio/kamailio.cfg"]
+    volumes:
+      - ./kamailio/kamailio.cfg:/etc/kamailio/kamailio.cfg:ro
+      - ./kamailio/tls.cfg:/etc/kamailio/tls.cfg:ro
+      - ./kamailio/dbtext:/etc/kamailio/dbtext:ro
+      - ./certs:/etc/kamailio/certs:ro
+    depends_on:
+      push-relay:
+        condition: service_healthy
+      acs-kds-msrp:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "kamcmd", "-s", "unix:/tmp/kamailio_ctl", "core.uptime"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 4s
+    networks:
+      lightrcs-lab:
+        aliases:
+          - ims.lab.local
+          - kamailio-ims
+
+  peer-bot:
+    build:
+      context: ./peer-bot
+      dockerfile: Dockerfile
+    container_name: lightrcs-peer-bot
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8086:8086/tcp"
+    environment:
+      BOT_SIP_URI: sip:+15550100200@ims.lab.local
+      BOT_SIP_USER: "+15550100200"
+      BOT_SIP_PASSWORD: lab-rcs-pass-200
+      CHARLIE_SIP_URI: sip:+15550100300@ims.lab.local
+      LAB_HOME_DOMAIN: ims.lab.local
+      KAMAILIO_HOST: kamailio-ims
+      KAMAILIO_PORT: "5061"
+      ACS_BASE_URL: https://acs-kds-msrp:8443
+      MSRP_HOST: acs-kds-msrp
+      MSRP_PORT: "2855"
+      LAB_CA_CERT: /certs/lab_ca.crt
+      BOT_CONTROL_PORT: "8086"
+    volumes:
+      - ./certs:/certs:ro
+    depends_on:
+      kamailio-ims:
+        condition: service_healthy
+      acs-kds-msrp:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8086/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    networks:
+      lightrcs-lab:
+        aliases:
+          - peer-bot
+
+networks:
+  lightrcs-lab:
+    driver: bridge

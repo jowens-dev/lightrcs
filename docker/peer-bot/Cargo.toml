@@ -1,0 +1,24 @@
+[package]
+name = "lightrcs-peer-bot"
+version = "0.1.0"
+edition = "2021"
+description = "Independent Rust RFC 9420 (suite 0x0001) MLS reference peer oracle for LightRCS GSMA UP 3.0 Docker testbed"
+
+[dependencies]
+# Pinned versions verified compatible with rust:1.85-slim (no sha2 0.11 / MSRV 1.88 pull-in)
+mls-rs = "=0.51.0"
+mls-rs-crypto-rustcrypto = "=0.18.0"
+
+axum = "0.7.9"
+base64 = "0.22.1"
+chrono = { version = "0.4.39", default-features = false, features = ["clock", "std"] }
+hex = "0.4.3"
+md-5 = "0.10.6"
+reqwest = { version = "0.12.12", default-features = false, features = ["json", "rustls-tls"] }
+rustls = { version = "0.23.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2.0"
+serde = { version = "1.0.217", features = ["derive"] }
+serde_json = "1.0.138"
+tokio = { version = "1.43.0", features = ["full"] }
+tokio-rustls = "0.26.1"
+uuid = { version = "1.11.0", features = ["v4"] }

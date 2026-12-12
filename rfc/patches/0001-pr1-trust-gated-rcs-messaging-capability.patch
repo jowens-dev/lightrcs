@@ -1,0 +1,244 @@
+From f86580ad880e5c56c41a3692f8185016ea9fc2e1 Mon Sep 17 00:00:00 2001
+From: LightOS RCS Engineering <rcs-rfc@lightrcs.local>
+Date: Fri, 11 Dec 2026 16:53:12 -0500
+Subject: [PATCH 1/4] pr1: add trust-gated rcs-messaging capability
+
+Adds the trust-gated 'rcs-messaging' capability to LightToolPolicy and
+defines LightConstants.CAPABILITY_RCS_MESSAGING_MARKER.
+
+Privilege-separation invariants:
+- ManifestGenerator emits ONLY:
+    <meta-data android:name="com.thelightphone.sdk.CAPABILITY_RCS_MESSAGING"
+               android:value="true" />
+- Zero Android telephony, SIM, SMS, or IMS permissions are added to
+  ALLOWED_PERMISSIONS or CAPABILITY_IMPLIED_PERMISSIONS.
+- Runtime access to carrier/IMS broker IPC methods remains gated inside
+  LightOS (uid=1000) by both this manifest marker and Light's trust
+  authorization allowlist.
+
+Adds unit tests in RcsMessagingCapabilityTest verifying TOML validation,
+rejection of telephony/IMS permissions even when rcs-messaging is
+declared, and marker-only manifest output.
+---
+ .../thelightphone/plugin/LightToolMetadata.kt |   9 +-
+ .../thelightphone/plugin/ManifestGenerator.kt |   3 +
+ .../plugin/RcsMessagingCapabilityTest.kt      | 152 ++++++++++++++++++
+ .../sdk/shared/LightConstants.kt              |   7 +
+ 4 files changed, 170 insertions(+), 1 deletion(-)
+ create mode 100644 plugin/src/test/kotlin/com/thelightphone/plugin/RcsMessagingCapabilityTest.kt
+
+diff --git a/plugin/src/main/kotlin/com/thelightphone/plugin/LightToolMetadata.kt b/plugin/src/main/kotlin/com/thelightphone/plugin/LightToolMetadata.kt
+index 9fca90f..9a244cc 100644
+--- a/plugin/src/main/kotlin/com/thelightphone/plugin/LightToolMetadata.kt
++++ b/plugin/src/main/kotlin/com/thelightphone/plugin/LightToolMetadata.kt
+@@ -224,9 +224,16 @@ object LightToolPolicy {
+     const val CLEARTEXT_HTTP: String = "cleartext-http"
+     /** Scheduled alerts that wake the device and bring the tool forward. */
+     const val ALERTS: String = "alerts"
++    /**
++     * Trust-gated RCS messaging capability. Emits only the SDK capability marker
++     * `<meta-data>` element — zero telephony, SIM, SMS, or IMS permissions are
++     * ever granted to the tool manifest; all carrier/IMS privileges stay inside
++     * LightOS (`uid=1000`) and require explicit runtime trust authorization.
++     */
++    const val RCS_MESSAGING: String = "rcs-messaging"
+ 
+     val ALLOWED_CAPABILITIES: Set<String> =
+-        setOf(DETACHED_AUDIO, AUDIO_DASH, TOOL_MANAGER_PROVIDER, CLEARTEXT_HTTP, ALERTS)
++        setOf(DETACHED_AUDIO, AUDIO_DASH, TOOL_MANAGER_PROVIDER, CLEARTEXT_HTTP, ALERTS, RCS_MESSAGING)
+ 
+     /** media3 version the SDK is built against, generated from its catalog. */
+     val MEDIA3_VERSION: String = LightSdkPlugin.readResourceLines("media3-version.txt").single()
+diff --git a/plugin/src/main/kotlin/com/thelightphone/plugin/ManifestGenerator.kt b/plugin/src/main/kotlin/com/thelightphone/plugin/ManifestGenerator.kt
+index 0cc2954..db3061c 100644
+--- a/plugin/src/main/kotlin/com/thelightphone/plugin/ManifestGenerator.kt
++++ b/plugin/src/main/kotlin/com/thelightphone/plugin/ManifestGenerator.kt
+@@ -44,6 +44,9 @@ object ManifestGenerator {
+         val screenOrientation = metadata.orientation?.let {
+             "\n            |            android:screenOrientation=\"${xmlAttr(it)}\""
+         }.orEmpty()
++        // Every declared capability emits its SDK <meta-data> marker. Trust-gated
++        // capabilities such as RCS_MESSAGING intentionally emit ONLY this marker
++        // and contribute zero Android telephony/IMS permissions or components.
+         val capabilityMarkers = marginBlock(
+             metadata.capabilities.flatMap { capability ->
+                 listOf(
+diff --git a/plugin/src/test/kotlin/com/thelightphone/plugin/RcsMessagingCapabilityTest.kt b/plugin/src/test/kotlin/com/thelightphone/plugin/RcsMessagingCapabilityTest.kt
+new file mode 100644
+index 0000000..f4d1ea3
+--- /dev/null
++++ b/plugin/src/test/kotlin/com/thelightphone/plugin/RcsMessagingCapabilityTest.kt
+@@ -0,0 +1,152 @@
++package com.thelightphone.plugin
++
++import org.junit.jupiter.api.Test
++import org.junit.jupiter.api.assertThrows
++import org.junit.jupiter.api.io.TempDir
++import java.io.File
++import java.nio.file.Path
++import kotlin.test.assertEquals
++import kotlin.test.assertFalse
++import kotlin.test.assertNull
++import kotlin.test.assertTrue
++
++class RcsMessagingCapabilityTest {
++
++    private fun writeToml(
++        dir: Path,
++        capabilities: String = "\"rcs-messaging\"",
++        permissions: String = "",
++    ): File {
++        val file = dir.resolve("lighttool.toml").toFile()
++        file.writeText(
++            """
++            [tool]
++            id = "io.lightrcs.tool"
++            label = "LightRCS"
++            versionCode = 1
++            versionName = "0.1.0"
++            permissions = [$permissions]
++            capabilities = [$capabilities]
++            serverPackage = "com.lightos"
++            """.trimIndent()
++        )
++        return file
++    }
++
++    @Test
++    fun `rcs-messaging is a declarable capability`(@TempDir dir: Path) {
++        val meta = LightToolMetadata.parse(writeToml(dir))
++
++        assertEquals(listOf(LightToolPolicy.RCS_MESSAGING), meta.capabilities)
++        assertEquals(
++            "com.thelightphone.sdk.CAPABILITY_RCS_MESSAGING",
++            LightToolPolicy.capabilityMarker(LightToolPolicy.RCS_MESSAGING),
++        )
++    }
++
++    @Test
++    fun `rcs-messaging combines with other allowlisted capabilities`(@TempDir dir: Path) {
++        val meta = LightToolMetadata.parse(
++            writeToml(dir, capabilities = "\"tool-manager-provider\", \"rcs-messaging\""),
++        )
++
++        assertEquals(
++            listOf(LightToolPolicy.TOOL_MANAGER_PROVIDER, LightToolPolicy.RCS_MESSAGING),
++            meta.capabilities,
++        )
++    }
++
++    @Test
++    fun `duplicate rcs-messaging capability is rejected`(@TempDir dir: Path) {
++        val ex = assertThrows<LightToolMetadataException> {
++            LightToolMetadata.parse(
++                writeToml(dir, capabilities = "\"rcs-messaging\", \"rcs-messaging\""),
++            )
++        }
++
++        assertTrue(ex.message!!.contains("duplicate capability"), ex.message ?: "")
++    }
++
++    @Test
++    fun `rcs-messaging contributes zero implied permissions or dependencies`() {
++        assertNull(LightToolPolicy.CAPABILITY_IMPLIED_PERMISSIONS[LightToolPolicy.RCS_MESSAGING])
++        assertNull(LightToolPolicy.CAPABILITY_IMPLIED_DEPENDENCIES[LightToolPolicy.RCS_MESSAGING])
++    }
++
++    @Test
++    fun `telephony, sms, and ims permissions remain strictly disallowed even with rcs-messaging`(@TempDir dir: Path) {
++        val forbiddenPermissions = listOf(
++            "android.permission.READ_PHONE_STATE",
++            "android.permission.READ_PRIVILEGED_PHONE_STATE",
++            "android.permission.PERFORM_IMS_SINGLE_REGISTRATION",
++            "android.permission.USE_ICC_AUTH_WITH_DEVICE_IDENTIFIER",
++            "android.permission.READ_SMS",
++            "android.permission.RECEIVE_SMS",
++            "android.permission.SEND_SMS",
++            "android.permission.CONNECTIVITY_USE_RESTRICTED_NETWORKS",
++        )
++
++        for (perm in forbiddenPermissions) {
++            val ex = assertThrows<LightToolMetadataException> {
++                LightToolMetadata.parse(
++                    writeToml(
++                        dir,
++                        capabilities = "\"rcs-messaging\"",
++                        permissions = "\"$perm\"",
++                    ),
++                )
++            }
++            assertTrue(
++                ex.message!!.contains("permission not allowed: $perm"),
++                "expected rejection for $perm; got ${ex.message}",
++            )
++        }
++    }
++
++    @Test
++    fun `manifest generator emits only the rcs capability marker and zero telephony or ims permissions`() {
++        val xml = ManifestGenerator.render(
++            LightToolMetadata(
++                toolId = "io.lightrcs.tool",
++                label = "LightRCS",
++                versionCode = 1,
++                versionName = "0.1.0",
++                permissions = emptyList(),
++                capabilities = listOf(LightToolPolicy.RCS_MESSAGING),
++                serverPackage = "com.lightos",
++            )
++        )
++
++        assertTrue(
++            xml.contains(
++                """        <meta-data
++            android:name="com.thelightphone.sdk.CAPABILITY_RCS_MESSAGING"
++            android:value="true" />"""
++            ),
++            "expected CAPABILITY_RCS_MESSAGING meta-data; got:\n$xml",
++        )
++        assertFalse(xml.contains("<uses-permission"), "no permissions should be emitted:\n$xml")
++        assertFalse(xml.contains("<service"), "no services should be emitted:\n$xml")
++        assertFalse(xml.contains("<provider"), "no providers should be emitted:\n$xml")
++        assertFalse(xml.contains("IMS"), "no IMS entries should be emitted:\n$xml")
++        assertFalse(xml.contains("SMS"), "no SMS entries should be emitted:\n$xml")
++        assertFalse(xml.contains("PHONE"), "no phone permissions should be emitted:\n$xml")
++    }
++
++    @Test
++    fun `without rcs-messaging capability no marker is emitted`() {
++        val xml = ManifestGenerator.render(
++            LightToolMetadata(
++                toolId = "com.example.mytool",
++                label = "Plain Tool",
++                versionCode = 1,
++                versionName = "1.0.0",
++                permissions = listOf("android.permission.INTERNET"),
++                capabilities = emptyList(),
++                serverPackage = "com.lightos",
++            )
++        )
++
++        assertFalse(xml.contains("CAPABILITY_RCS_MESSAGING"))
++    }
++}
+diff --git a/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/LightConstants.kt b/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/LightConstants.kt
+index 7020582..15acc4b 100644
+--- a/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/LightConstants.kt
++++ b/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/LightConstants.kt
+@@ -24,6 +24,13 @@ object LightConstants {
+      */
+     const val CAPABILITY_ALERTS_MARKER = "com.thelightphone.sdk.CAPABILITY_ALERTS"
+ 
++    /**
++     * Application meta-data the Light Gradle plugin writes for tools that declare
++     * `capabilities = ["rcs-messaging"]` in lighttool.toml. Runtime access to RCS
++     * broker IPC methods requires both this marker and LightOS trust authorization.
++     */
++    const val CAPABILITY_RCS_MESSAGING_MARKER = "com.thelightphone.sdk.CAPABILITY_RCS_MESSAGING"
++
+     /**
+      * Notification extra (the alert id) marking a notification as a scheduled tool alert.
+      * The server foregrounds the posting tool when it sees one.
+-- 
+2.55.0
+

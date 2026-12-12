@@ -1,0 +1,15 @@
+.gradle/
+.kotlin/
+.idea/
+*.iml
+build/
+local.properties
+.DS_Store
+docker/certs/*.key
+docker/certs/*.pem
+docker/certs/*.crt
+docker/certs/lab_ca.txt
+docker/certs/lightrcs-lab-config.json
+docker/.venv-lab/
+docker/data/
+light-sdk/

@@ -1,0 +1,17 @@
+# Multi-arch native fallback Dockerfile for Kamailio 5.8.x on Alpine 3.21 (amd64 + arm64)
+# Use via `docker compose -f docker-compose.yml -f docker-compose.fallback.yml up -d`
+# if GHCR prunes `ghcr.io/kamailio/kamailio-ci:5.8.4-alpine` or if native arm64 is preferred.
+FROM alpine:3.21
+
+RUN apk add --no-cache \
+        kamailio \
+        kamailio-tls \
+        kamailio-db \
+        kamailio-dbtext \
+        kamailio-extras \
+        ca-certificates \
+    && mkdir -p /etc/kamailio/certs /etc/kamailio/dbtext
+
+EXPOSE 5061/tcp
+
+ENTRYPOINT ["kamailio", "-DD", "-E", "-f", "/etc/kamailio/kamailio.cfg"]

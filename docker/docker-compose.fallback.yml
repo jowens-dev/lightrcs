@@ -1,0 +1,10 @@
+# Optional multi-arch native Alpine 3.21 override for Kamailio 5.8.x (amd64 + arm64)
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.fallback.yml up -d --build
+services:
+  kamailio-ims:
+    image: lightrcs-kamailio-alpine:5.8
+    platform: ""
+    build:
+      context: ./kamailio
+      dockerfile: Dockerfile.fallback

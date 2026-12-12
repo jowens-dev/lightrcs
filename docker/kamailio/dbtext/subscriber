@@ -1,0 +1,7 @@
+id(int,auto) username(string) domain(string) password(string) ha1(string) ha1b(string)
+1:+15550100100:ims.lab.local:lab-rcs-pass-100:72ca644f7700edc41a7b50586ac95a6d:002c9137fafeb88fc536d04f1afc7665
+2:+15550100100@ims.lab.local:ims.lab.local:lab-rcs-pass-100:002c9137fafeb88fc536d04f1afc7665:1f8626d1467541c8b61676c06184baf1
+3:+15550100200:ims.lab.local:lab-rcs-pass-200:d51ac8f6345fd5903ef3b58e9caddae3:638014f82bc17ef6b7febdc7de3ae39d
+4:+15550100200@ims.lab.local:ims.lab.local:lab-rcs-pass-200:638014f82bc17ef6b7febdc7de3ae39d:7fa2322a7e6548c78de98a04e143803b
+5:+15550100300:ims.lab.local:lab-rcs-pass-300:dd90ca4f4e1940dc0254ecd9d72f1134:7ba988057ad776950ab9150b2d824f3e
+6:+15550100300@ims.lab.local:ims.lab.local:lab-rcs-pass-300:7ba988057ad776950ab9150b2d824f3e:e3ea3b458a03d0936172267ea613569a
