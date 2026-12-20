@@ -1,54 +1,43 @@
-From c99e216de56d67e6ca30188e3e39526a2ce2539a Mon Sep 17 00:00:00 2001
+From e1a7cb95a401cb37690213a69a807ce0bbf3cf30 Mon Sep 17 00:00:00 2001
 From: LightOS RCS Engineering <rcs-rfc@lightrcs.local>
-Date: Fri, 11 Dec 2026 17:34:33 -0500
+Date: Sun, 20 Dec 2026 12:53:07 -0500
 Subject: [PATCH 2/4] pr2: add non-blocking RCS SipDelegate, UICC, and MSRP
  broker IPC
 
-Introduces the non-blocking uid=1000 RCS platform broker IPC contract
-between LightOS (com.lightos, ROLE_SMS holder) and an authorized RCS
-tool, plus pure-Kotlin server-side policy, payload validation, and rate
-limiting seams:
+Adds the non-blocking RCS broker IPC contract and server-side enforcement:
 
 - sdk/shared:
-  * Adds all 9 LightServiceMethod objects and registers all 9 in
-    allMethods: RcsGetSubscriptionInfo, RcsIccAuthenticate (APPTYPE_USIM=2
-    / APPTYPE_ISIM=5, AUTHTYPE_EAP_SIM=128 / AUTHTYPE_EAP_AKA=129),
-    RcsPublishAutoConfig, RcsManageSipDelegate, RcsSendSipMessage (with
-    configVersion: Long), RcsNotifySipMessageReceived,
-    RcsNotifySipMessageReceiveError, RcsCleanupSipSession, and
-    RcsManageMsrpTunnel.
-  * Adds typed PUSH_INSTANCE_LOCAL async event DTOs (RcsLocalEvent and
-    RcsLocalEventCodec) covering sip_delegate_created, sip_config_changed
-    (with REDACTED IMEI default), sip_feature_tags_changed, sip_rx,
-    sip_tx_ack, sip_tx_failed, and sip_delegate_destroyed.
+  * Adds 9 LightServiceMethod definitions registered in allMethods:
+    RcsGetSubscriptionInfo, RcsIccAuthenticate (USIM=2 / ISIM=5,
+    EAP_SIM=128 / EAP_AKA=129), RcsPublishAutoConfig,
+    RcsManageSipDelegate, RcsSendSipMessage (with configVersion: Long),
+    RcsNotifySipMessageReceived, RcsNotifySipMessageReceiveError,
+    RcsCleanupSipSession, and RcsManageMsrpTunnel.
+  * Adds typed PUSH_INSTANCE_LOCAL RcsLocalEvent DTOs and RcsLocalEventCodec.
 - sdk/server:
-  * RcsBrokerPolicy: enforces dual capability (CAPABILITY_RCS_MESSAGING)
-    plus host trust authorization on every package in the calling UID,
-    returning LightResult.ErrorCode.NoPermission otherwise.
-  * RcsPayloadValidator: enforces UTF-8 byte limits of headerSection <=
-    14 KiB, contentBase64 <= 48 KiB (decoded raw <= 36 KiB), total Binder
-    JSON <= 64 KiB, challengeBase64 <= 512 B, and parameter invariants
-    returning LightResult.ErrorCode.InvalidParameters.
-  * RcsIccAuthRateLimiter: thread-safe sliding-window cap of 10 calls/min
-    per calling UID returning status=RATE_LIMITED.
-  * RcsBrokerHost / RcsBrokerDispatcher and LightSdkServer host hooks
-    (isRcsCallerAuthorized, rcsBrokerHost, rcsIccAuthRateLimiter) wired
-    into LightSdkService.
-- Unit tests in RcsServiceMethodTest (:sdk:shared:test) and
-  RcsBrokerTest (:sdk:server:test) verify every invariant.
+  * RcsBrokerPolicy enforces capability marker + host trust on every
+    package in the calling UID (NoPermission otherwise).
+  * RcsPayloadValidator enforces Binder UTF-8 size caps (headerSection <=
+    14 KiB, contentBase64 <= 48 KiB / raw <= 36 KiB, total JSON <= 64 KiB,
+    challengeBase64 <= 512 B) returning InvalidParameters.
+  * RcsIccAuthRateLimiter caps UICC auth at 10 calls/min per UID
+    (status=RATE_LIMITED).
+  * Wires RcsBrokerDispatcher and LightSdkServer hooks into LightSdkService.
+- Adds unit tests in RcsServiceMethodTest (:sdk:shared:test) and
+  RcsBrokerTest (:sdk:server:test).
 ---
- .../sdk/server/LightSdkServer.kt              |  24 +
+ .../sdk/server/LightSdkServer.kt              |  21 +
  .../sdk/server/LightSdkService.kt             |  33 ++
  .../sdk/server/rcs/RcsBrokerDispatcher.kt     | 179 ++++++
- .../sdk/server/rcs/RcsBrokerHost.kt           | 109 ++++
+ .../sdk/server/rcs/RcsBrokerHost.kt           | 104 ++++
  .../sdk/server/rcs/RcsBrokerPolicy.kt         |  37 ++
  .../sdk/server/rcs/RcsIccAuthRateLimiter.kt   |  52 ++
  .../sdk/server/rcs/RcsPayloadValidator.kt     | 214 ++++++++
- sdk/server/src/test/kotlin/RcsBrokerTest.kt   | 512 ++++++++++++++++++
- .../sdk/shared/LightServiceMethod.kt          | 184 +++++++
+ sdk/server/src/test/kotlin/RcsBrokerTest.kt   | 511 ++++++++++++++++++
+ .../sdk/shared/LightServiceMethod.kt          | 182 +++++++
  .../thelightphone/sdk/shared/RcsLocalEvent.kt | 114 ++++
  .../sdk/shared/RcsServiceMethodTest.kt        | 220 ++++++++
- 11 files changed, 1678 insertions(+)
+ 11 files changed, 1667 insertions(+)
  create mode 100644 sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerDispatcher.kt
  create mode 100644 sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerHost.kt
  create mode 100644 sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerPolicy.kt
@@ -59,7 +48,7 @@ limiting seams:
  create mode 100644 sdk/shared/src/test/kotlin/com/thelightphone/sdk/shared/RcsServiceMethodTest.kt
 
 diff --git a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkServer.kt b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkServer.kt
-index 769801a..4b25425 100644
+index 20c4da6..ff1f6ee 100644
 --- a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkServer.kt
 +++ b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkServer.kt
 @@ -18,6 +18,9 @@ import android.util.Log
@@ -72,36 +61,33 @@ index 769801a..4b25425 100644
  import com.thelightphone.sdk.server.toolmanager.UsbTethering
  import com.thelightphone.sdk.shared.LightConstants
  import com.thelightphone.sdk.shared.LightResult
-@@ -317,6 +320,27 @@ object LightSdkServer {
+@@ -326,6 +329,24 @@ object LightSdkServer {
          LightResult.Error(LightResult.ErrorCode.Unknown, "ReleaseLocationUpdates not configured")
      }
  
 +    /**
-+     * Second factor of RCS broker authorization (in addition to the generated
-+     * [LightConstants.CAPABILITY_RCS_MESSAGING_MARKER] manifest marker). Fail-closed by default:
-+     * `com.lightos` overrides this to verify signing certificate SHA-256 + package name against
-+     * Light's Trust Bundle RCS allowlist; `sdk/emulator` may override for local testing.
++     * Runtime trust check for RCS broker callers (checked alongside [LightConstants.CAPABILITY_RCS_MESSAGING_MARKER]).
++     * Fails closed by default.
 +     *
 +     * Settable from enclosing application!! May be run on any thread
 +     */
 +    var isRcsCallerAuthorized: (callingUid: Int, packageName: String) -> Boolean = { _, _ -> false }
 +
 +    /**
-+     * Host implementation of the non-blocking Android 14 RCS IMS/UICC/MSRP broker.
-+     * `com.lightos` (`uid=1000`, `ROLE_SMS` holder) binds `SipDelegateManager`,
-+     * `ProvisioningManager`, `TelephonyManager.getIccAuthentication`, and IMS-PDN MSRP loopback
-+     * proxying here; `sdk/emulator` injects a deterministic mock host.
++     * Host implementation of the non-blocking RCS IMS/UICC/MSRP broker.
++     *
++     * Settable from enclosing application!! May be run on any thread
 +     */
 +    @Volatile var rcsBrokerHost: RcsBrokerHost = UnavailableRcsBrokerHost
 +
-+    /** Sliding-window rate limiter (default 10 calls/min/UID) guarding UICC EAP-AKA/SIM auth. */
++    /** Sliding-window rate limiter (default 10 calls/min/UID) for UICC auth challenges. */
 +    val rcsIccAuthRateLimiter: RcsIccAuthRateLimiter = RcsIccAuthRateLimiter()
 +
      /**
       * Whether [LightNotificationListenerService] may bring this tool forward for an alert it
       * posted. Only asked for allowed tools that declare the alerts capability. The enclosing app
 diff --git a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkService.kt b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkService.kt
-index 370d72d..4a47302 100644
+index ce74814..bb7b270 100644
 --- a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkService.kt
 +++ b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkService.kt
 @@ -12,6 +12,7 @@ import android.os.Binder
@@ -137,7 +123,7 @@ index 370d72d..4a47302 100644
      private fun verifyCallerIsInstalledClient(callingId: Int): Boolean {
          val clientFilterLevel = settings.clientFilterLevel
          return LightSdkServer.isCallerAllowed(
-@@ -301,6 +320,20 @@ class LightSdkService : Service() {
+@@ -308,6 +327,20 @@ class LightSdkService : Service() {
                  )
              }
  
@@ -345,26 +331,21 @@ index 0000000..4803072
 +}
 diff --git a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerHost.kt b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerHost.kt
 new file mode 100644
-index 0000000..93cf7f3
+index 0000000..52a815e
 --- /dev/null
 +++ b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/rcs/RcsBrokerHost.kt
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,104 @@
 +package com.thelightphone.sdk.server.rcs
 +
 +import com.thelightphone.sdk.shared.LightResult
 +import com.thelightphone.sdk.shared.LightServiceMethod
 +
 +/**
-+ * Host-supplied implementation of privileged Android 14 IMS/UICC/MSRP operations.
++ * Host implementation of privileged IMS/UICC/MSRP operations.
 + *
-+ * On production LightOS devices (`com.lightos`, `uid=1000`, `ROLE_SMS` holder), this interface
-+ * wraps AOSP `SipDelegateManager`, `ProvisioningManager`, `TelephonyManager.getIccAuthentication`,
-+ * and `ConnectivityManager.requestNetwork(NET_CAPABILITY_IMS)` for session-mode MSRP loopback
-+ * proxying. All long-running IMS operations must enqueue onto an internal executor and return
-+ * promptly (< 50 ms) to keep Binder transactions well inside the 5 s client timeout, pushing async
-+ * callbacks back via `LightPushDistributor.sendLocalMessage(...)` using `RcsLocalEvent`.
-+ *
-+ * In `sdk/emulator`, the emulator injects a deterministic mock host without holding `ROLE_SMS`.
++ * Long-running operations should enqueue onto an internal executor and return promptly so
++ * Binder transactions stay within the client timeout, delivering async events via
++ * `LightPushDistributor.sendLocalMessage(...)` using `RcsLocalEvent`.
 + */
 +interface RcsBrokerHost {
 +    fun getSubscriptionInfo(
@@ -781,10 +762,10 @@ index 0000000..73d2e33
 +}
 diff --git a/sdk/server/src/test/kotlin/RcsBrokerTest.kt b/sdk/server/src/test/kotlin/RcsBrokerTest.kt
 new file mode 100644
-index 0000000..0785b75
+index 0000000..a9c07ba
 --- /dev/null
 +++ b/sdk/server/src/test/kotlin/RcsBrokerTest.kt
-@@ -0,0 +1,512 @@
+@@ -0,0 +1,511 @@
 +import com.thelightphone.sdk.server.rcs.RcsBrokerDispatcher
 +import com.thelightphone.sdk.server.rcs.RcsBrokerHost
 +import com.thelightphone.sdk.server.rcs.RcsBrokerPolicy
@@ -1162,7 +1143,6 @@ index 0000000..0785b75
 +            ).code,
 +        )
 +
-+        // Only the exact valid request reached the host!
 +        assertEquals(1, host.calls.size)
 +    }
 +
@@ -1298,14 +1278,14 @@ index 0000000..0785b75
 +    }
 +}
 diff --git a/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/LightServiceMethod.kt b/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/LightServiceMethod.kt
-index c723260..671a697 100644
+index 4090567..9d26c5f 100644
 --- a/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/LightServiceMethod.kt
 +++ b/sdk/shared/src/main/kotlin/com/thelightphone/sdk/shared/LightServiceMethod.kt
-@@ -206,6 +206,181 @@ sealed interface LightServiceMethod<TRequest, TResponse> {
+@@ -212,6 +212,179 @@ sealed interface LightServiceMethod<TRequest, TResponse> {
          )
      }
  
-+    /** 1. Read-only carrier capability & E.164 MSISDN snapshot. NEVER exposes raw IMSI, IMEI, or ICCID. */
++    /** Read-only carrier capability and E.164 MSISDN snapshot; never exposes IMSI, IMEI, or ICCID. */
 +    object RcsGetSubscriptionInfo : LightServiceMethod<Unit, RcsGetSubscriptionInfo.Response> {
 +        override val id = "RcsGetSubscriptionInfo"
 +        override val requestSerializer = serializer<Unit>()
@@ -1323,7 +1303,7 @@ index c723260..671a697 100644
 +        )
 +    }
 +
-+    /** 2. Scoped UICC EAP-AKA/SIM challenge proxy (GSMA TS.43 §2.8). Bounded RIL timeout; rate-limited (max 10/min). */
++    /** Scoped UICC EAP-AKA/SIM challenge proxy (GSMA TS.43 §2.8); rate-limited per UID. */
 +    object RcsIccAuthenticate : LightServiceMethod<RcsIccAuthenticate.Request, RcsIccAuthenticate.Response> {
 +        const val APPTYPE_USIM: Int = 2
 +        const val APPTYPE_ISIM: Int = 5
@@ -1355,7 +1335,7 @@ index c723260..671a697 100644
 +        )
 +    }
 +
-+    /** 3. Publish RcsClientConfiguration & feed ACS XML into AOSP ProvisioningManager. */
++    /** Publishes RcsClientConfiguration and forwards ACS XML to ProvisioningManager. */
 +    object RcsPublishAutoConfig : LightServiceMethod<RcsPublishAutoConfig.Request, RcsPublishAutoConfig.Response> {
 +        override val id = "RcsPublishAutoConfig"
 +        override val requestSerializer = serializer<Request>()
@@ -1376,7 +1356,7 @@ index c723260..671a697 100644
 +        data class Response(val accepted: Boolean)
 +    }
 +
-+    /** 4. Non-blocking request to create/destroy an AOSP SipDelegate (lifecycle delivered via PUSH_INSTANCE_LOCAL). */
++    /** Non-blocking request to create or destroy a SipDelegate; lifecycle arrives via PUSH_INSTANCE_LOCAL. */
 +    object RcsManageSipDelegate : LightServiceMethod<RcsManageSipDelegate.Request, RcsManageSipDelegate.Response> {
 +        const val ACTION_CREATE: String = "CREATE"
 +        const val ACTION_DESTROY: String = "DESTROY"
@@ -1400,7 +1380,7 @@ index c723260..671a697 100644
 +        )
 +    }
 +
-+    /** 5. Non-blocking outbound SIP message (<= 64 KiB total JSON). Ack/fail arrives via PUSH_INSTANCE_LOCAL. */
++    /** Non-blocking outbound SIP message (<= 64 KiB JSON); ack/failure arrives via PUSH_INSTANCE_LOCAL. */
 +    object RcsSendSipMessage : LightServiceMethod<RcsSendSipMessage.Request, RcsSendSipMessage.Response> {
 +        override val id = "RcsSendSipMessage"
 +        override val requestSerializer = serializer<Request>()
@@ -1420,7 +1400,7 @@ index c723260..671a697 100644
 +        data class Response(val queued: Boolean)
 +    }
 +
-+    /** 6. Confirm inbound SIP message receipt (wraps SipDelegateConnection.notifyMessageReceived). */
++    /** Confirms inbound SIP receipt (SipDelegateConnection.notifyMessageReceived). */
 +    object RcsNotifySipMessageReceived : LightServiceMethod<RcsNotifySipMessageReceived.Request, Unit> {
 +        override val id = "RcsNotifySipMessageReceived"
 +        override val requestSerializer = serializer<Request>()
@@ -1430,7 +1410,7 @@ index c723260..671a697 100644
 +        data class Request(val delegateId: String, val viaTransactionId: String)
 +    }
 +
-+    /** 7. Report inbound SIP decode/processing failure (wraps SipDelegateConnection.notifyMessageReceiveError). */
++    /** Reports inbound SIP receive failure (SipDelegateConnection.notifyMessageReceiveError). */
 +    object RcsNotifySipMessageReceiveError : LightServiceMethod<RcsNotifySipMessageReceiveError.Request, Unit> {
 +        override val id = "RcsNotifySipMessageReceiveError"
 +        override val requestSerializer = serializer<Request>()
@@ -1440,7 +1420,7 @@ index c723260..671a697 100644
 +        data class Request(val delegateId: String, val viaTransactionId: String, val reason: Int)
 +    }
 +
-+    /** 8. Release a terminated SIP dialog (wraps SipDelegateConnection.cleanupSession). */
++    /** Releases a terminated SIP dialog (SipDelegateConnection.cleanupSession). */
 +    object RcsCleanupSipSession : LightServiceMethod<RcsCleanupSipSession.Request, Unit> {
 +        override val id = "RcsCleanupSipSession"
 +        override val requestSerializer = serializer<Request>()
@@ -1451,9 +1431,7 @@ index c723260..671a697 100644
 +    }
 +
 +    /**
-+     * 9. IMS-PDN MSRP Loopback Proxy (required for carrier session-mode MSRP > 1,300 B).
-+     * Binds the carrier IMS network via ConnectivityManager.requestNetwork(NET_CAPABILITY_IMS)
-+     * in com.lightos and exposes an authenticated 127.0.0.1 ephemeral TLS/TCP tunnel.
++     * Manages an IMS-PDN loopback TCP tunnel (`NET_CAPABILITY_IMS`) for session-mode MSRP.
 +     */
 +    object RcsManageMsrpTunnel : LightServiceMethod<RcsManageMsrpTunnel.Request, RcsManageMsrpTunnel.Response> {
 +        const val ACTION_OPEN: String = "OPEN"
@@ -1483,7 +1461,7 @@ index c723260..671a697 100644
      /**
       * Base type for tool-defined methods that are not part of [allMethods].
       * The server routes these through [com.thelightphone.sdk.server.LightSdkServer.customServiceMethodResolver].
-@@ -228,4 +403,13 @@ val allMethods: Map<String, LightServiceMethod<*, *>> = listOf(
+@@ -235,4 +408,13 @@ val allMethods: Map<String, LightServiceMethod<*, *>> = listOf(
      LightServiceMethod.RequestLocationUpdates,
      LightServiceMethod.ReleaseLocationUpdates,
      LightServiceMethod.GetKeyboardPackage,
@@ -1844,5 +1822,5 @@ index 0000000..4ce1643
 +    }
 +}
 -- 
-2.55.0
+2.54.0 (Apple Git-157)
 

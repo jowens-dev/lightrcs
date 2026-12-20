@@ -27,8 +27,11 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import importlib.util
+import os
 import re
 import sys
+import types
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -399,6 +402,325 @@ async def _run_critical_3_send_only_socket_regression() -> None:
     print("[PASS] test_critical_3_send_only_socket_uses_mailbox_and_push")
 
 
+def _load_push_relay_app_module() -> tuple[types.ModuleType, dict[str, types.ModuleType | None]]:
+    """Loads `docker/push-relay/app.py` with zero-dependency stdlib shims if FastAPI/httpx aren't installed."""
+    saved_modules: dict[str, types.ModuleType | None] = {}
+    needed = ("fastapi", "pydantic", "httpx")
+    has_real_deps = True
+    for mod_name in needed:
+        try:
+            __import__(mod_name)
+        except ImportError:
+            has_real_deps = False
+            break
+
+    if not has_real_deps:
+        for mod_name in needed:
+            saved_modules[mod_name] = sys.modules.get(mod_name)
+
+        fake_fastapi = types.ModuleType("fastapi")
+
+        class _FakeHTTPException(Exception):
+            def __init__(self, status_code: int, detail: str = "") -> None:
+                super().__init__(detail)
+                self.status_code = status_code
+                self.detail = detail
+
+        class _FakeFastAPI:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+            def get(self, *_args: object, **_kwargs: object):  # type: ignore[no-untyped-def]
+                return lambda fn: fn
+
+            def post(self, *_args: object, **_kwargs: object):  # type: ignore[no-untyped-def]
+                return lambda fn: fn
+
+        class _FakeRequest:
+            def __init__(self, raw_body: bytes, headers: dict[str, str] | None = None) -> None:
+                self._raw_body = raw_body
+                self.headers = {k.lower(): v for k, v in (headers or {}).items()}
+
+            async def body(self) -> bytes:
+                return self._raw_body
+
+        fake_fastapi.FastAPI = _FakeFastAPI  # type: ignore[attr-defined]
+        fake_fastapi.HTTPException = _FakeHTTPException  # type: ignore[attr-defined]
+        fake_fastapi.Query = lambda default=None, **_kw: default  # type: ignore[attr-defined]
+        fake_fastapi.Request = _FakeRequest  # type: ignore[attr-defined]
+
+        fake_pydantic = types.ModuleType("pydantic")
+
+        class _FakeBaseModel:
+            def __init__(self, **kwargs: object) -> None:
+                for cls in reversed(type(self).__mro__):
+                    for attr, val in cls.__dict__.items():
+                        if not attr.startswith("_") and not callable(val):
+                            setattr(self, attr, val)
+                for key, val in kwargs.items():
+                    setattr(self, key, val)
+
+        fake_pydantic.BaseModel = _FakeBaseModel  # type: ignore[attr-defined]
+        fake_pydantic.Field = lambda default=None, **_kw: default  # type: ignore[attr-defined]
+
+        fake_httpx = types.ModuleType("httpx")
+        fake_httpx.AsyncClient = object  # type: ignore[attr-defined]
+
+        sys.modules["fastapi"] = fake_fastapi
+        sys.modules["pydantic"] = fake_pydantic
+        sys.modules["httpx"] = fake_httpx
+
+    mod_name_under_test = "lightrcs_push_relay_app_under_test"
+    spec = importlib.util.spec_from_file_location(
+        mod_name_under_test,
+        DOCKER_DIR / "push-relay" / "app.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    saved_modules[mod_name_under_test] = sys.modules.get(mod_name_under_test)
+    sys.modules[mod_name_under_test] = module
+    spec.loader.exec_module(module)
+    return module, saved_modules
+
+
+async def _run_push_relay_lightos_hygiene_tests() -> None:
+    relay_app, saved_modules = _load_push_relay_app_module()
+    orig_async_client = relay_app.httpx.AsyncClient
+    orig_env_omit = os.environ.get("PUSH_OMIT_CONTENT_TYPE")
+    orig_env_wakeup = os.environ.get("PUSH_WAKEUP_ONLY")
+    captured_posts: list[dict[str, object]] = []
+
+    class _FakeResponse:
+        status_code = 200
+
+    class _CapturingAsyncClient:
+        def __init__(self, timeout: float = 5.0) -> None:
+            self.timeout = timeout
+
+        async def __aenter__(self) -> "_CapturingAsyncClient":
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+        async def post(
+            self,
+            url: str,
+            *,
+            content: bytes = b"",
+            headers: dict[str, str] | None = None,
+        ) -> _FakeResponse:
+            captured_posts.append(
+                {
+                    "url": url,
+                    "content": content,
+                    "headers": headers,
+                }
+            )
+            return _FakeResponse()
+
+    class _FakeSinkRequest:
+        def __init__(self, raw_body: bytes, headers: dict[str, str] | None = None) -> None:
+            self._raw_body = raw_body
+            self.headers = {k.lower(): v for k, v in (headers or {}).items()}
+
+        async def body(self) -> bytes:
+            return self._raw_body
+
+    try:
+        relay_app.httpx.AsyncClient = _CapturingAsyncClient
+        relay_app._REGISTRATIONS.clear()
+        relay_app._DELIVERIES.clear()
+        relay_app._MOCK_SINK_RECEIVED.clear()
+        os.environ.pop("PUSH_OMIT_CONTENT_TYPE", None)
+        os.environ.pop("PUSH_WAKEUP_ONLY", None)
+
+        secret = bytes.fromhex(
+            "00112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef"
+        )
+        secret_b64url = base64.urlsafe_b64encode(secret).decode("ascii").rstrip("=")
+        ts = 1_797_025_500
+
+        # 1. Default policy omits Content-Type for BOTH LightOS prod gateway and local emulator
+        lightos_url = "https://push.thelightphone.com/up/lightos-token-1"
+        emu_url = "http://host.docker.internal:8090/push/emu-token-1"
+
+        reg_lightos = await relay_app.register_push_target(
+            relay_app.RegisterRequest(
+                impuSipUri="sip:+15550100100@ims.lab.local",
+                pushEndpoint=lightos_url,
+                hmacSecretBase64Url=secret_b64url,
+            )
+        )
+        assert reg_lightos["omitContentType"] is True
+        assert reg_lightos["wakeupOnly"] is False
+
+        rec_lightos = await relay_app.notify_peer(
+            relay_app.NotifyRequest(
+                sipUri="sip:+15550100100@ims.lab.local",
+                flags=tickle.FLAG_PAGER_PENDING,
+                timestampSec=ts,
+            )
+        )
+        assert rec_lightos["delivered"] is True
+        assert rec_lightos["contentTypeOmitted"] is True
+        assert rec_lightos["wakeupOnly"] is False
+        last_post = captured_posts[-1]
+        assert last_post["url"] == lightos_url
+        assert last_post["headers"] is None, f"Expected omitted headers, got {last_post['headers']!r}"
+        sent_bytes = last_post["content"]
+        assert isinstance(sent_bytes, bytes) and len(sent_bytes) == 32
+        verified = tickle.verify_push_tickle(sent_bytes, secret, now_epoch_sec=ts)
+        assert verified.flags == tickle.FLAG_PAGER_PENDING
+
+        # Emulator URL also omits Content-Type cleanly by default (verified safe for Ktor receiveText)
+        await relay_app.register_push_target(
+            relay_app.RegisterRequest(
+                impuSipUri="sip:+15550100101@ims.lab.local",
+                pushEndpoint=emu_url,
+                hmacSecretBase64Url=secret_b64url,
+            )
+        )
+        rec_emu = await relay_app.notify_peer(
+            relay_app.NotifyRequest(
+                sipUri="sip:+15550100101@ims.lab.local",
+                timestampSec=ts,
+            )
+        )
+        assert rec_emu["contentTypeOmitted"] is True
+        assert captured_posts[-1]["headers"] is None
+
+        # 2. PUSH_OMIT_CONTENT_TYPE=auto omits for non-localhost/LightOS and keeps for localhost/emulator
+        body_auto_prod, hdrs_auto_prod, _, omit_auto_prod = relay_app.build_push_delivery_request(
+            lightos_url,
+            rec_lightos["wirePayload"],
+            env_omit_content_type="auto",
+        )
+        assert omit_auto_prod is True and hdrs_auto_prod == {} and len(body_auto_prod) == 32
+
+        body_auto_emu, hdrs_auto_emu, _, omit_auto_emu = relay_app.build_push_delivery_request(
+            emu_url,
+            rec_emu["wirePayload"],
+            env_omit_content_type="auto",
+        )
+        assert omit_auto_emu is False
+        assert hdrs_auto_emu == {"Content-Type": "text/plain; charset=utf-8"}
+        assert len(body_auto_emu) == 32
+
+        # 3. Explicit omitContentType=False sends Content-Type; explicit True overrides env=0
+        await relay_app.register_push_target(
+            relay_app.RegisterRequest(
+                impuSipUri="sip:+15550100102@ims.lab.local",
+                pushEndpoint=emu_url,
+                hmacSecretBase64Url=secret_b64url,
+                omitContentType=False,
+            )
+        )
+        rec_with_ct = await relay_app.notify_peer(
+            relay_app.NotifyRequest(sipUri="sip:+15550100102@ims.lab.local", timestampSec=ts)
+        )
+        assert rec_with_ct["contentTypeOmitted"] is False
+        assert captured_posts[-1]["headers"] == {"Content-Type": "text/plain; charset=utf-8"}
+
+        os.environ["PUSH_OMIT_CONTENT_TYPE"] = "0"
+        await relay_app.register_push_target(
+            relay_app.RegisterRequest(
+                impuSipUri="sip:+15550100103@ims.lab.local",
+                pushEndpoint=lightos_url,
+                hmacSecretBase64Url=secret_b64url,
+                omitContentType=True,
+            )
+        )
+        rec_force_omit = await relay_app.notify_peer(
+            relay_app.NotifyRequest(sipUri="sip:+15550100103@ims.lab.local", timestampSec=ts)
+        )
+        assert rec_force_omit["contentTypeOmitted"] is True
+        assert captured_posts[-1]["headers"] is None
+
+        # 4. wakeupOnly=True sends exact b"{}" with NO Content-Type header (even with env=0 & omitContentType=False)
+        reg_wakeup = await relay_app.register_push_target(
+            relay_app.RegisterRequest(
+                impuSipUri="sip:+15550100104@ims.lab.local",
+                pushEndpoint=lightos_url,
+                omitContentType=False,
+                wakeupOnly=True,
+            )
+        )
+        assert reg_wakeup["wakeupOnly"] is True
+        assert reg_wakeup["omitContentType"] is True
+
+        rec_wakeup = await relay_app.notify_peer(
+            relay_app.NotifyRequest(sipUri="sip:+15550100104@ims.lab.local", timestampSec=ts)
+        )
+        assert rec_wakeup["delivered"] is True
+        assert rec_wakeup["wakeupOnly"] is True
+        assert rec_wakeup["contentTypeOmitted"] is True
+        assert rec_wakeup["wirePayload"] == "{}"
+        assert rec_wakeup["wireLength"] == 2
+        assert captured_posts[-1]["content"] == b"{}"
+        assert captured_posts[-1]["headers"] is None
+
+        # Per-notify wakeupOnly=True override on a normal HMAC registration also emits b"{}" with no Content-Type
+        rec_override_wakeup = await relay_app.notify_peer(
+            relay_app.NotifyRequest(
+                sipUri="sip:+15550100102@ims.lab.local",
+                timestampSec=ts,
+                wakeupOnly=True,
+            )
+        )
+        assert rec_override_wakeup["wirePayload"] == "{}"
+        assert rec_override_wakeup["wakeupOnly"] is True
+        assert rec_override_wakeup["contentTypeOmitted"] is True
+        assert captured_posts[-1]["content"] == b"{}"
+        assert captured_posts[-1]["headers"] is None
+
+        # 5. Mock sink accepts b"{}" and 32-char tickle with NO Content-Type header cleanly
+        sink_wakeup = await relay_app.mock_emulator_push_sink(
+            "tok-wakeup", _FakeSinkRequest(b"{}", headers={})
+        )
+        assert sink_wakeup["wirePayload"] == "{}"
+        assert sink_wakeup["byteLength"] == 2
+        assert sink_wakeup["opaqueEmptyWakeup"] is True
+        assert sink_wakeup["pureAsciiBase64Url"] is False
+        assert sink_wakeup["contentTypeHeader"] is None
+        assert sink_wakeup["corruptedByUtf8Roundtrip"] is False
+
+        sink_tickle = await relay_app.mock_emulator_push_sink(
+            "tok-tickle", _FakeSinkRequest(sent_bytes, headers={})
+        )
+        assert sink_tickle["pureAsciiBase64Url"] is True
+        assert sink_tickle["opaqueEmptyWakeup"] is False
+        assert sink_tickle["contentTypeHeader"] is None
+        assert sink_tickle["corruptedByUtf8Roundtrip"] is False
+
+        # 6. Helper parity with Kotlin PushSyncCoordinator.isOpaqueEmptyWakeup
+        for accepted in (b"", b"{}", b" {} ", b"\r\n{}\t\n", b"   {}   "):
+            assert relay_app.is_opaque_empty_wakeup(accepted) is True, f"Should accept {accepted!r}"
+        for rejected in (b"   ", b"{ }", b'{"a":1}', b"    {}   ", b"{}\x00", sent_bytes):
+            assert relay_app.is_opaque_empty_wakeup(rejected) is False, f"Should reject {rejected!r}"
+
+        print("[PASS] test_push_relay_lightos_header_hygiene_and_wakeup_only")
+    finally:
+        relay_app.httpx.AsyncClient = orig_async_client
+        if orig_env_omit is None:
+            os.environ.pop("PUSH_OMIT_CONTENT_TYPE", None)
+        else:
+            os.environ["PUSH_OMIT_CONTENT_TYPE"] = orig_env_omit
+        if orig_env_wakeup is None:
+            os.environ.pop("PUSH_WAKEUP_ONLY", None)
+        else:
+            os.environ["PUSH_WAKEUP_ONLY"] = orig_env_wakeup
+        for mod_name, prev in saved_modules.items():
+            if prev is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = prev
+
+
+def test_push_relay_lightos_header_hygiene_and_wakeup_only() -> None:
+    asyncio.run(_run_push_relay_lightos_hygiene_tests())
+
+
 def test_critical_regressions() -> None:
     asyncio.run(_run_critical_1_group_fanout_regression())
     asyncio.run(_run_critical_3_send_only_socket_regression())
@@ -406,6 +728,7 @@ def test_critical_regressions() -> None:
 
 if __name__ == "__main__":
     test_push_tickle_exact_wire_contract()
+    test_push_relay_lightos_header_hygiene_and_wakeup_only()
     test_rcc14_xml_matches_wap_parser()
     test_msrp_multi_chunk_out_of_order_and_cpim()
     test_critical_regressions()

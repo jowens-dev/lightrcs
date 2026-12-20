@@ -1,97 +1,88 @@
-From ad3b3098a418eaede9fc0f68f580e52ed1801393 Mon Sep 17 00:00:00 2001
+From 00c32f67d1457b897da0155f594a012a0e34ce27 Mon Sep 17 00:00:00 2001
 From: LightOS RCS Engineering <rcs-rfc@lightrcs.local>
-Date: Fri, 11 Dec 2026 17:37:48 -0500
+Date: Sun, 20 Dec 2026 12:53:47 -0500
 Subject: [PATCH 3/4] pr3: fix UnifiedPush RFC 8291 keys, offline local
  channel, cold-start context, Doze hook, and binary emulator push
 
-Fixes five UnifiedPush and push-wakeup defects across sdk/shared,
-sdk/client, sdk/server, and sdk/emulator:
+Fixes five UnifiedPush and push-wakeup issues across sdk/shared, sdk/client, sdk/server, and sdk/emulator (addresses lightphone/light-sdk#420):
 
 1. RFC 8291 credential persistence & binary compatibility:
-   - Completes LightPushManager.updatePushCredentials() (removing TODO)
-     to persist PUSH_PUB_KEY and PUSH_AUTH_SECRET, remove stale keys
-     when pubKeySet is null, and clear all 4 keys in
-     clearPushCredentials().
+   - Completes LightPushManager.updatePushCredentials() to persist
+     PUSH_PUB_KEY and PUSH_AUTH_SECRET, clear stale keys when pubKeySet
+     is null, and clear all 4 keys in clearPushCredentials().
    - Adds @JvmOverloads pubKey and authSecret fields to
-     LightServerPushCredentials, preserving the exact 2-arg JVM
-     constructor for v0.4.2-compiled tools.
+     LightServerPushCredentials, preserving the 2-arg JVM constructor.
 
 2. Offline PUSH_CHANNEL_LOCAL registration:
    - Updates LightPushDistributor so PUSH_CHANNEL_LOCAL bypasses
      LightSdkServer.pushEndpointFetcher and synthesizes
-     "local://<callerPackage>/<token>" directly offline.
+     "local://<callerPackage>/<token>" offline.
 
 3. Android 14 Doze-safe broadcast options hook (public SDK compatible):
-   - Adds LightSdkServer.pushBroadcastOptionsProvider: ((String) -> Bundle?)?
-     so privileged hosts (com.lightos, compiled against AOSP @SystemApi
-     stubs) can supply BroadcastOptions with setTemporaryAppAllowlist(...)
-     while sdk/server calls the public Android 14 API
-     context.sendBroadcast(intent, null, options) and compiles cleanly
-     against public compileSdk = 36 stubs.
+   - Adds LightSdkServer.pushBroadcastOptionsProvider so privileged hosts
+     can supply BroadcastOptions (e.g. setTemporaryAppAllowlist) while
+     sdk/server uses the public sendBroadcast(intent, null, options) API.
 
-4. Cold-start SealedLightContext & PUSH_INSTANCE_LOCAL delivery:
+4. Cold-start SealedLightContext & PUSH_INSTANCE_LOCAL delivery (#420):
    - Adds backward-compatible default methods on LightEntryPoint:
      onToolCreate(context, serverData),
      onPushNotification(context, data), and
      onLocalMessage(context, data).
-   - Routes both PUSH_INSTANCE_REMOTE and PUSH_INSTANCE_LOCAL in
+   - Routes PUSH_INSTANCE_REMOTE and PUSH_INSTANCE_LOCAL in
      LightPushService with an application-backed SealedLightContext,
-     bounded 10 s coroutine timeout, and try/finally guarded
-     PARTIAL_WAKE_LOCK (declaring WAKE_LOCK in sdk/client manifest).
+     bounded 10 s timeout, and try/finally guarded PARTIAL_WAKE_LOCK.
 
 5. Binary push payload preservation in EmulatorHttpServer:
    - Replaces call.receiveText() / body.toByteArray() with
-     call.receive<ByteArray>() and logs only body.size bytes so raw
-     RFC 8291 ciphertexts and binary payloads pass unmodified without
-     UTF-8 U+FFFD corruption.
+     call.receive<ByteArray>() and logs only body.size bytes so binary
+     payloads pass through unmodified across Content-Type values.
 
-Includes pure-JVM unit tests in sdk/shared, sdk/client, sdk/server, and
-sdk/emulator (live embedded Netty binary POST verification).
+Includes JVM unit tests in sdk/shared, sdk/client, sdk/server, and sdk/emulator.
 ---
  sdk/client/src/main/AndroidManifest.xml       |   2 +
- .../com/thelightphone/sdk/EntryPoint.kt       |  29 +++
+ .../com/thelightphone/sdk/EntryPoint.kt       |  27 ++
  .../com/thelightphone/sdk/LightActivity.kt    |  15 +-
  .../com/thelightphone/sdk/LightPushManager.kt |  46 +++-
- .../com/thelightphone/sdk/LightPushService.kt |  99 ++++++-
+ .../com/thelightphone/sdk/LightPushService.kt |  96 ++++++-
  .../thelightphone/sdk/LightSdkApplication.kt  |   5 +-
  .../sdk/LightPushManagerAndServiceTest.kt     | 246 ++++++++++++++++++
- .../sdk/emulator/http/EmulatorHttpServer.kt   |  64 +++--
- .../http/EmulatorPushBinaryBodyTest.kt        |  82 ++++++
- .../sdk/server/LightPushDistributor.kt        |  71 ++++-
- .../sdk/server/LightSdkServer.kt              |  14 +
+ .../sdk/emulator/http/EmulatorHttpServer.kt   |  60 +++--
+ .../http/EmulatorPushBinaryBodyTest.kt        |  93 +++++++
+ .../sdk/server/LightPushDistributor.kt        |  65 ++++-
+ .../sdk/server/LightSdkServer.kt              |  10 +
  .../test/kotlin/LightPushDistributorTest.kt   | 103 ++++++++
  .../sdk/shared/LightServerData.kt             |  10 +-
  .../shared/LightServerPushCredentialsTest.kt  |  48 ++++
- 14 files changed, 779 insertions(+), 55 deletions(-)
+ 14 files changed, 771 insertions(+), 55 deletions(-)
  create mode 100644 sdk/client/src/test/kotlin/com/thelightphone/sdk/LightPushManagerAndServiceTest.kt
  create mode 100644 sdk/emulator/src/test/kotlin/com/thelightphone/sdk/emulator/http/EmulatorPushBinaryBodyTest.kt
  create mode 100644 sdk/server/src/test/kotlin/LightPushDistributorTest.kt
  create mode 100644 sdk/shared/src/test/kotlin/com/thelightphone/sdk/shared/LightServerPushCredentialsTest.kt
 
 diff --git a/sdk/client/src/main/AndroidManifest.xml b/sdk/client/src/main/AndroidManifest.xml
-index 56a3f3e..e544ce4 100644
+index 56a3f3e..195940b 100644
 --- a/sdk/client/src/main/AndroidManifest.xml
 +++ b/sdk/client/src/main/AndroidManifest.xml
 @@ -6,6 +6,8 @@
          android:name="android.hardware.usb.host"
          android:required="false" />
      <uses-permission android:name="android.permission.VIBRATE" />
-+    <!-- Bounded 10 s PARTIAL_WAKE_LOCK inside LightPushService during Doze push delivery. -->
++    <!-- Bounded PARTIAL_WAKE_LOCK during LightPushService dispatch. -->
 +    <uses-permission android:name="android.permission.WAKE_LOCK" />
      <application>
          <service
              android:name="com.thelightphone.sdk.LightPushService"
 diff --git a/sdk/client/src/main/kotlin/com/thelightphone/sdk/EntryPoint.kt b/sdk/client/src/main/kotlin/com/thelightphone/sdk/EntryPoint.kt
-index 57dfe6d..2f7f799 100644
+index 57dfe6d..1730d7e 100644
 --- a/sdk/client/src/main/kotlin/com/thelightphone/sdk/EntryPoint.kt
 +++ b/sdk/client/src/main/kotlin/com/thelightphone/sdk/EntryPoint.kt
-@@ -13,8 +13,37 @@ annotation class EntryPoint
+@@ -13,8 +13,35 @@ annotation class EntryPoint
  interface LightEntryPoint {
      suspend fun onToolCreate(serverData: StateFlow<LightServerData?>): Unit = Unit
  
 +    /**
-+     * Application-context-aware lifecycle callback invoked when the tool process starts.
-+     * Defaults to forwarding to [onToolCreate] without context for backwards compatibility.
++     * Context-aware lifecycle callback invoked when the tool process starts.
++     * Defaults to forwarding to [onToolCreate] without context.
 +     */
 +    suspend fun onToolCreate(
 +        context: SealedLightContext,
@@ -101,9 +92,8 @@ index 57dfe6d..2f7f799 100644
      suspend fun onPushNotification(data: ByteArray): Unit = Unit
  
 +    /**
-+     * Cold-start-safe callback invoked when a remote UnifiedPush notification arrives on
-+     * [com.thelightphone.sdk.shared.LightConstants.PUSH_INSTANCE_REMOTE]. Supplies an
-+     * application-backed [SealedLightContext] even when no Activity has been created.
++     * Cold-start-safe callback for remote UnifiedPush messages on
++     * [com.thelightphone.sdk.shared.LightConstants.PUSH_INSTANCE_REMOTE].
 +     */
 +    suspend fun onPushNotification(
 +        context: SealedLightContext,
@@ -111,9 +101,8 @@ index 57dfe6d..2f7f799 100644
 +    ): Unit = onPushNotification(data)
 +
 +    /**
-+     * Cold-start-safe callback invoked when a host-local message arrives on
-+     * [com.thelightphone.sdk.shared.LightConstants.PUSH_INSTANCE_LOCAL] (for example,
-+     * async RCS `SipDelegate` callbacks from LightOS).
++     * Cold-start-safe callback for host-local messages on
++     * [com.thelightphone.sdk.shared.LightConstants.PUSH_INSTANCE_LOCAL].
 +     */
 +    suspend fun onLocalMessage(
 +        context: SealedLightContext,
@@ -232,7 +221,7 @@ index cfc01b9..97bfdd5 100644
 \ No newline at end of file
 +}
 diff --git a/sdk/client/src/main/kotlin/com/thelightphone/sdk/LightPushService.kt b/sdk/client/src/main/kotlin/com/thelightphone/sdk/LightPushService.kt
-index 664893a..d2e2e5f 100644
+index 664893a..5c48200 100644
 --- a/sdk/client/src/main/kotlin/com/thelightphone/sdk/LightPushService.kt
 +++ b/sdk/client/src/main/kotlin/com/thelightphone/sdk/LightPushService.kt
 @@ -1,10 +1,14 @@
@@ -319,7 +308,7 @@ index 664893a..d2e2e5f 100644
      ) {
          if (LightConstants.PUSH_INSTANCE_REMOTE == instance) {
              serviceScope.launch {
-@@ -59,4 +92,58 @@ class LightPushService : PushService() {
+@@ -59,4 +92,55 @@ class LightPushService : PushService() {
              }
          }
      }
@@ -345,10 +334,7 @@ index 664893a..d2e2e5f 100644
 +    }
 +}
 +
-+/**
-+ * Pure-Kotlin testable push dispatch seam shared by [LightPushService.onMessage] and JVM unit tests.
-+ * Always invokes [onReleaseWakeLock] in a `finally` block (on completion, timeout, or exception).
-+ */
++/** Dispatches a push payload with a bounded timeout, always invoking [onReleaseWakeLock]. */
 +internal suspend fun dispatchPushMessage(
 +    instance: String,
 +    payload: ByteArray,
@@ -401,7 +387,7 @@ index 5ec5e73..51de9fd 100644
  
 diff --git a/sdk/client/src/test/kotlin/com/thelightphone/sdk/LightPushManagerAndServiceTest.kt b/sdk/client/src/test/kotlin/com/thelightphone/sdk/LightPushManagerAndServiceTest.kt
 new file mode 100644
-index 0000000..1351628
+index 0000000..56878e1
 --- /dev/null
 +++ b/sdk/client/src/test/kotlin/com/thelightphone/sdk/LightPushManagerAndServiceTest.kt
 @@ -0,0 +1,246 @@
@@ -551,7 +537,7 @@ index 0000000..1351628
 +            assertContentEquals(remotePayload, receivedRemoteBytes)
 +            assertEquals(1, wakeLockReleases)
 +
-+            val localPayload = """{"type":"sip_rx","delegateId":"dlg-1"}""".encodeToByteArray()
++            val localPayload = """{"event":"sync","id":"evt-1"}""".encodeToByteArray()
 +            val localOk = dispatchPushMessage(
 +                instance = LightConstants.PUSH_INSTANCE_LOCAL,
 +                payload = localPayload,
@@ -652,7 +638,7 @@ index 0000000..1351628
 +        }
 +}
 diff --git a/sdk/emulator/src/main/kotlin/com/thelightphone/sdk/emulator/http/EmulatorHttpServer.kt b/sdk/emulator/src/main/kotlin/com/thelightphone/sdk/emulator/http/EmulatorHttpServer.kt
-index 87d5561..feffb8b 100644
+index 87d5561..1e9bfd5 100644
 --- a/sdk/emulator/src/main/kotlin/com/thelightphone/sdk/emulator/http/EmulatorHttpServer.kt
 +++ b/sdk/emulator/src/main/kotlin/com/thelightphone/sdk/emulator/http/EmulatorHttpServer.kt
 @@ -28,13 +28,14 @@ import io.ktor.server.netty.Netty
@@ -713,16 +699,12 @@ index 87d5561..feffb8b 100644
                  post("/location/default") {
                      val latitude = call.request.queryParameters["latitude"]?.toDoubleOrNull()
                      val longitude = call.request.queryParameters["longitude"]?.toDoubleOrNull()
-@@ -613,3 +607,29 @@ internal fun submitTrustBundle(
+@@ -613,3 +607,25 @@ internal fun submitTrustBundle(
          }
          result
      }
 +
-+/**
-+ * Installs the `/push/{token}` UnifiedPush relay endpoint reading raw binary bytes via
-+ * `call.receive<ByteArray>()` so arbitrary RFC 8291 ciphertexts and binary payloads pass
-+ * through unmodified without UTF-8 `U+FFFD` replacement corruption.
-+ */
++/** Installs `/push/{token}`, reading raw bytes so binary payloads are not UTF-8 decoded. */
 +internal fun Route.installEmulatorPushRoute(
 +    resolveRegistration: suspend (token: String) -> String?,
 +    onDeliver: (packageName: String, token: String, body: ByteArray) -> Unit,
@@ -745,14 +727,17 @@ index 87d5561..feffb8b 100644
 +}
 diff --git a/sdk/emulator/src/test/kotlin/com/thelightphone/sdk/emulator/http/EmulatorPushBinaryBodyTest.kt b/sdk/emulator/src/test/kotlin/com/thelightphone/sdk/emulator/http/EmulatorPushBinaryBodyTest.kt
 new file mode 100644
-index 0000000..c7ad1ed
+index 0000000..ee9c72a
 --- /dev/null
 +++ b/sdk/emulator/src/test/kotlin/com/thelightphone/sdk/emulator/http/EmulatorPushBinaryBodyTest.kt
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,93 @@
 +package com.thelightphone.sdk.emulator.http
 +
++import io.ktor.serialization.kotlinx.json.json
++import io.ktor.server.application.install
 +import io.ktor.server.engine.embeddedServer
 +import io.ktor.server.netty.Netty
++import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 +import io.ktor.server.routing.routing
 +import kotlinx.coroutines.runBlocking
 +import java.net.HttpURLConnection
@@ -766,8 +751,7 @@ index 0000000..c7ad1ed
 +
 +    @Test
 +    fun pushRoutePreservesArbitraryNonUtf8BinaryBytesVerbatim() = runBlocking {
-+        // Contains invalid UTF-8 lead/continuation bytes, NUL, and truncated sequences that
-+        // call.receiveText().toByteArray() would corrupt into EF BF BD (U+FFFD).
++        // Invalid UTF-8 sequences and NUL that receiveText().toByteArray() would replace with U+FFFD.
 +        val rawBinaryPayload = byteArrayOf(
 +            0x00,
 +            0x01,
@@ -789,10 +773,11 @@ index 0000000..c7ad1ed
 +        var deliveredBody: ByteArray? = null
 +
 +        val server = embeddedServer(Netty, host = "127.0.0.1", port = 0) {
++            install(ContentNegotiation) { json() }
 +            routing {
 +                installEmulatorPushRoute(
 +                    resolveRegistration = { token ->
-+                        if (token == "tok-bin-1") "io.lightrcs.tool" else null
++                        if (token == "tok-bin-1") "com.example.tool" else null
 +                    },
 +                    onDeliver = { pkg, tok, body ->
 +                        deliveredPackage = pkg
@@ -806,18 +791,26 @@ index 0000000..c7ad1ed
 +        try {
 +            val port = server.engine.resolvedConnectors().single().port
 +
-+            val okConn = (URI("http://127.0.0.1:$port/push/tok-bin-1").toURL().openConnection() as HttpURLConnection).apply {
-+                requestMethod = "POST"
-+                doOutput = true
-+                setRequestProperty("Content-Type", "application/octet-stream")
-+                outputStream.use { it.write(rawBinaryPayload) }
-+            }
-+            assertEquals(200, okConn.responseCode)
-+            okConn.disconnect()
++            for (contentType in listOf("application/octet-stream", "application/json", null)) {
++                deliveredPackage = null
++                deliveredToken = null
++                deliveredBody = null
 +
-+            assertEquals("io.lightrcs.tool", deliveredPackage)
-+            assertEquals("tok-bin-1", deliveredToken)
-+            assertContentEquals(rawBinaryPayload, assertNotNull(deliveredBody))
++                val okConn = (URI("http://127.0.0.1:$port/push/tok-bin-1").toURL().openConnection() as HttpURLConnection).apply {
++                    requestMethod = "POST"
++                    doOutput = true
++                    if (contentType != null) {
++                        setRequestProperty("Content-Type", contentType)
++                    }
++                    outputStream.use { it.write(rawBinaryPayload) }
++                }
++                assertEquals(200, okConn.responseCode, "Expected 200 for Content-Type=$contentType")
++                okConn.disconnect()
++
++                assertEquals("com.example.tool", deliveredPackage)
++                assertEquals("tok-bin-1", deliveredToken)
++                assertContentEquals(rawBinaryPayload, assertNotNull(deliveredBody))
++            }
 +
 +            val notFoundConn = (URI("http://127.0.0.1:$port/push/unknown-tok").toURL().openConnection() as HttpURLConnection).apply {
 +                requestMethod = "POST"
@@ -832,7 +825,7 @@ index 0000000..c7ad1ed
 +    }
 +}
 diff --git a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightPushDistributor.kt b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightPushDistributor.kt
-index 310e006..e531eb5 100644
+index 310e006..ec837de 100644
 --- a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightPushDistributor.kt
 +++ b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightPushDistributor.kt
 @@ -5,6 +5,7 @@ import android.content.Context
@@ -880,17 +873,15 @@ index 310e006..e531eb5 100644
  
          currentCoroutineContext().ensureActive()
          if (endpoint == null) {
-@@ -230,3 +236,50 @@ class LightPushDistributor : BroadcastReceiver() {
+@@ -230,3 +236,44 @@ class LightPushDistributor : BroadcastReceiver() {
          context.sendBroadcast(response)
      }
  }
 +
 +/**
-+ * Resolves the UnifiedPush registration endpoint for [channel].
-+ *
-+ * For [LightConstants.PUSH_CHANNEL_LOCAL], skips [endpointFetcher] completely and synthesizes
-+ * a deterministic `"local://<callerPackage>/<token>"` URI so local IPC channel registration
-+ * succeeds 100% offline / on carrier IMS PDN.
++ * Resolves the registration endpoint for [channel].
++ * [LightConstants.PUSH_CHANNEL_LOCAL] synthesizes `"local://<callerPackage>/<token>"` offline
++ * without calling [endpointFetcher].
 + */
 +internal fun resolveRegistrationEndpoint(
 +    channel: String?,
@@ -913,11 +904,7 @@ index 310e006..e531eb5 100644
 +        }
 +}
 +
-+/**
-+ * Pure-Kotlin dispatch seam for [LightPushDistributor.sendMessage]. When [optionsProvider]
-+ * returns non-null options (e.g., an Android 14 `BroadcastOptions` Bundle supplied by
-+ * `com.lightos`), calls [sendWithOptions]; otherwise falls back to [sendPlain].
-+ */
++/** Dispatches a push broadcast with [optionsProvider] options when present, or plain otherwise. */
 +internal fun <T : Any> dispatchPushBroadcast(
 +    packageName: String,
 +    optionsProvider: ((packageName: String) -> T?)?,
@@ -932,7 +919,7 @@ index 310e006..e531eb5 100644
 +    }
 +}
 diff --git a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkServer.kt b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkServer.kt
-index 4b25425..a12d080 100644
+index ff1f6ee..26f5bc4 100644
 --- a/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkServer.kt
 +++ b/sdk/server/src/main/kotlin/com/thelightphone/sdk/server/LightSdkServer.kt
 @@ -11,6 +11,7 @@ import android.content.pm.ApplicationInfo
@@ -943,18 +930,14 @@ index 4b25425..a12d080 100644
  import android.os.Process
  import android.os.UserHandle
  import android.service.notification.StatusBarNotification
-@@ -244,6 +245,19 @@ object LightSdkServer {
+@@ -244,6 +245,15 @@ object LightSdkServer {
              "https://localhost/$token"
          }
  
 +    /**
-+     * Optional host hook supplying Android [android.app.BroadcastOptions] (serialized via
-+     * `toBundle()`) when [LightPushDistributor.sendMessage] wakes a tool.
-+     *
-+     * Privileged system hosts (`com.lightos`, compiled against AOSP `@SystemApi` stubs) supply
-+     * `BroadcastOptions.makeBasic().apply { setTemporaryAppAllowlist(...) }.toBundle()` so Android
-+     * 14 Doze grants woken tools a temporary execution and network window, while keeping
-+     * `sdk/server` 100% compilable against public SDK stubs (`compileSdk = 36`).
++     * Optional hook supplying [android.app.BroadcastOptions] (via `toBundle()`) when
++     * [LightPushDistributor.sendMessage] wakes a tool, e.g. to attach a temporary Doze
++     * allowlist in system builds while keeping `sdk/server` on public SDK stubs.
 +     *
 +     * Settable from enclosing application!! May be run on any thread
 +     */
@@ -965,7 +948,7 @@ index 4b25425..a12d080 100644
       *
 diff --git a/sdk/server/src/test/kotlin/LightPushDistributorTest.kt b/sdk/server/src/test/kotlin/LightPushDistributorTest.kt
 new file mode 100644
-index 0000000..67a7101
+index 0000000..16ec13b
 --- /dev/null
 +++ b/sdk/server/src/test/kotlin/LightPushDistributorTest.kt
 @@ -0,0 +1,103 @@
@@ -983,7 +966,7 @@ index 0000000..67a7101
 +        var fetcherCalls = 0
 +        val endpoint = resolveRegistrationEndpoint(
 +            channel = LightConstants.PUSH_CHANNEL_LOCAL,
-+            callerPackage = "io.lightrcs.tool",
++            callerPackage = "com.example.tool",
 +            token = "tok-local-1",
 +            vapid = null,
 +            existingEndpoint = null,
@@ -993,7 +976,7 @@ index 0000000..67a7101
 +            },
 +        )
 +
-+        assertEquals("local://io.lightrcs.tool/tok-local-1", endpoint)
++        assertEquals("local://com.example.tool/tok-local-1", endpoint)
 +        assertEquals(0, fetcherCalls)
 +    }
 +
@@ -1002,7 +985,7 @@ index 0000000..67a7101
 +        var fetcherCalls = 0
 +        val fetched = resolveRegistrationEndpoint(
 +            channel = LightConstants.PUSH_CHANNEL_REMOTE,
-+            callerPackage = "io.lightrcs.tool",
++            callerPackage = "com.example.tool",
 +            token = "tok-remote-1",
 +            vapid = "vapid-key",
 +            existingEndpoint = null,
@@ -1011,12 +994,12 @@ index 0000000..67a7101
 +                "https://push.light.example/$pkg/$tok?v=$vapid"
 +            },
 +        )
-+        assertEquals("https://push.light.example/io.lightrcs.tool/tok-remote-1?v=vapid-key", fetched)
++        assertEquals("https://push.light.example/com.example.tool/tok-remote-1?v=vapid-key", fetched)
 +        assertEquals(1, fetcherCalls)
 +
 +        val reused = resolveRegistrationEndpoint(
 +            channel = LightConstants.PUSH_CHANNEL_REMOTE,
-+            callerPackage = "io.lightrcs.tool",
++            callerPackage = "com.example.tool",
 +            token = "tok-remote-1",
 +            vapid = "vapid-key",
 +            existingEndpoint = fetched,
@@ -1030,7 +1013,7 @@ index 0000000..67a7101
 +
 +        val failed = resolveRegistrationEndpoint(
 +            channel = LightConstants.PUSH_CHANNEL_REMOTE,
-+            callerPackage = "io.lightrcs.tool",
++            callerPackage = "com.example.tool",
 +            token = "tok-remote-2",
 +            vapid = null,
 +            existingEndpoint = null,
@@ -1045,16 +1028,16 @@ index 0000000..67a7101
 +        val deliveredOptions = mutableListOf<String>()
 +
 +        dispatchPushBroadcast<String>(
-+            packageName = "io.lightrcs.tool",
++            packageName = "com.example.tool",
 +            optionsProvider = { pkg -> "doze-allowlist-bundle:$pkg" },
 +            sendPlain = { plainCalls++ },
 +            sendWithOptions = { deliveredOptions += it },
 +        )
 +        assertEquals(0, plainCalls)
-+        assertEquals(listOf("doze-allowlist-bundle:io.lightrcs.tool"), deliveredOptions)
++        assertEquals(listOf("doze-allowlist-bundle:com.example.tool"), deliveredOptions)
 +
 +        dispatchPushBroadcast<String>(
-+            packageName = "io.lightrcs.tool",
++            packageName = "com.example.tool",
 +            optionsProvider = { null },
 +            sendPlain = { plainCalls++ },
 +            sendWithOptions = { deliveredOptions += it },
@@ -1063,7 +1046,7 @@ index 0000000..67a7101
 +        assertEquals(1, deliveredOptions.size)
 +
 +        dispatchPushBroadcast<String>(
-+            packageName = "io.lightrcs.tool",
++            packageName = "com.example.tool",
 +            optionsProvider = null,
 +            sendPlain = { plainCalls++ },
 +            sendWithOptions = { deliveredOptions += it },
@@ -1093,7 +1076,7 @@ index c1b94ae..05ff82f 100644
 +data class LightServerData(val pushCredentials: LightServerPushCredentials?)
 diff --git a/sdk/shared/src/test/kotlin/com/thelightphone/sdk/shared/LightServerPushCredentialsTest.kt b/sdk/shared/src/test/kotlin/com/thelightphone/sdk/shared/LightServerPushCredentialsTest.kt
 new file mode 100644
-index 0000000..2eaceab
+index 0000000..3981838
 --- /dev/null
 +++ b/sdk/shared/src/test/kotlin/com/thelightphone/sdk/shared/LightServerPushCredentialsTest.kt
 @@ -0,0 +1,48 @@
@@ -1116,7 +1099,7 @@ index 0000000..2eaceab
 +        assertNull(creds.pubKey)
 +        assertNull(creds.authSecret)
 +
-+        // Verify the exact 2-arg JVM constructor expected by v0.4.2-compiled tools exists.
++        // Verify the 2-arg JVM constructor remains intact for binary compatibility.
 +        val ctor = LightServerPushCredentials::class.java.getConstructor(
 +            String::class.java,
 +            Instant::class.java,
@@ -1146,5 +1129,5 @@ index 0000000..2eaceab
 +    }
 +}
 -- 
-2.55.0
+2.54.0 (Apple Git-157)
 

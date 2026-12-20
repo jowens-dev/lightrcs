@@ -1,50 +1,33 @@
-From c3382b58b495a43aef2e5c9cb3935a60268ed05f Mon Sep 17 00:00:00 2001
+From e2444b290a8fc0193cdef4a9b99d2a1fb8843384 Mon Sep 17 00:00:00 2001
 From: LightOS RCS Engineering <rcs-rfc@lightrcs.local>
-Date: Fri, 11 Dec 2026 17:38:05 -0500
+Date: Sun, 20 Dec 2026 12:53:54 -0500
 Subject: [PATCH 4/4] pr4: allowlist audited Rust MLS AAR (Option A: Wire
  CoreCrypto + JNA)
 
-Allowlists Option A for production GSMA Universal Profile 3.0 RCC.16
-MLS E2EE (cipher suite 0x0002 MLS_128_DHKEMP256_AES128GCM_SHA256_P256
-with X.509v3 PKI credentials), following the existing precedent of
-de.connect2x.trixnity:trixnity-client-cryptodriver-libolm:
+Allowlists Option A for production GSMA Universal Profile 3.0 RCC.16 MLS E2EE (cipher suite 0x0002 P-256 + X.509v3), following the existing de.connect2x.trixnity:trixnity-client-cryptodriver-libolm precedent:
 
 - com.wire:core-crypto-android
 - net.java.dev.jna:jna
 
-Why BOTH coordinates are mandatory (builder/lightbuilder/native.py):
-  lightbuilder/native.py:8-10 approves packaged lib/<abi>/*.so files
-  ONLY when served from an AAR whose Maven coordinate directly matches
-  allowed-dependencies.txt. Transitive native dependencies fail closed
-  at APK signing time. Because core-crypto-android invokes its Rust
-  OpenMLS shared library through UniFFI/JNA (libjnidispatch.so), BOTH
-  com.wire:core-crypto-android and net.java.dev.jna:jna must be
-  allowlisted, and consuming tools must declare exact release versions
-  including implementation("net.java.dev.jna:jna:<ver>@aar").
+Both coordinates are required because builder/lightbuilder/native.py approves packaged lib/<abi>/*.so files only from directly allowlisted AARs and fails closed on transitive native AARs (libjnidispatch.so).
 
-Option B (Recommended Long-Term Alternative):
-  Light Engineering can publish a minimal, reproducibly-built arm64-v8a
-  Android AAR wrapping AWS mls-rs (or openmls) via direct JNI (zero JNA
-  runtime and zero transitive libjnidispatch.so) under com.thelightphone
-  on Maven Central, shrinking the native-signing allowlist surface to a
-  single coordinate and single .so SHA-256 hash.
+Option B (recommended long-term alternative): a Light-published direct-JNI arm64-v8a AAR wrapping mls-rs/openmls under com.thelightphone with zero JNA dependency.
 ---
- .../plugin/allowed-dependencies.txt           |  5 +++++
+ .../plugin/allowed-dependencies.txt           |  4 ++++
  .../plugin/MlsNativeAllowlistTest.kt          | 19 +++++++++++++++++++
- 2 files changed, 24 insertions(+)
+ 2 files changed, 23 insertions(+)
  create mode 100644 plugin/src/test/kotlin/com/thelightphone/plugin/MlsNativeAllowlistTest.kt
 
 diff --git a/plugin/src/main/resources/com/thelightphone/plugin/allowed-dependencies.txt b/plugin/src/main/resources/com/thelightphone/plugin/allowed-dependencies.txt
-index 1fac867..c412608 100644
+index 1fac867..7ff899e 100644
 --- a/plugin/src/main/resources/com/thelightphone/plugin/allowed-dependencies.txt
 +++ b/plugin/src/main/resources/com/thelightphone/plugin/allowed-dependencies.txt
-@@ -38,3 +38,8 @@ de.connect2x.trixnity:trixnity-client
+@@ -38,3 +38,7 @@ de.connect2x.trixnity:trixnity-client
  de.connect2x.trixnity:trixnity-client-repository-room
  de.connect2x.trixnity:trixnity-client-media-okio
  de.connect2x.trixnity:trixnity-client-cryptodriver-libolm
-+# Option A (GSMA UP 3.0 RCC.16 audited Rust MLS): both coordinates are required
-+# because builder/lightbuilder/native.py fails closed on transitive native .so
-+# AARs (libjnidispatch.so). Tools using CoreCrypto must also declare jna@aar.
++# GSMA UP 3.0 RCC.16 audited Rust MLS (Option A); both entries are required
++# because lightbuilder/native.py fails closed on transitive native .so AARs.
 +com.wire:core-crypto-android
 +net.java.dev.jna:jna
 diff --git a/plugin/src/test/kotlin/com/thelightphone/plugin/MlsNativeAllowlistTest.kt b/plugin/src/test/kotlin/com/thelightphone/plugin/MlsNativeAllowlistTest.kt
@@ -73,5 +56,5 @@ index 0000000..d4ff094
 +    }
 +}
 -- 
-2.55.0
+2.54.0 (Apple Git-157)
 

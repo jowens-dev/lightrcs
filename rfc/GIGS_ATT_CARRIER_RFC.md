@@ -1,9 +1,9 @@
 # RFC: Native Non-GMS GSMA RCS Universal Profile 3.0 on LightOS (Light Flip & Light Phone III)
 
 - **Document ID:** `LIGHTOS-RFC-RCS-UP30-001`
-- **Status:** Proposed Engineering & Carrier Certification Blueprint (with Verified `light-sdk v0.4.2` Patchsets)
+- **Status:** Proposed Engineering & Carrier Certification Blueprint (with Verified `light-sdk v0.4.7` Patchsets)
 - **Target Audience:** Light Engineering (`light-sdk` / `com.lightos` platform team), Gigs MVNO Platform Engineering, AT&T MNO RCS & Entitlement Partner Engineering
-- **Baseline SDK:** `light-sdk v0.4.2` (commit `f43c5f5`, Kotlin `2.3.20`, AGP `8.12.3`, `compileSdk 36`, `minSdk 34`, `targetSdk 34`)
+- **Baseline SDK:** `light-sdk v0.4.7` (commit `f42dc89`, Kotlin `2.3.20`, AGP `8.12.3`, `compileSdk 36`, `minSdk 34`, `targetSdk 34`)
 - **Target Hardware:** Light Flip (2.8" 480×640 OLED, D-pad + T9 keypad, Nano SIM + eSIM, 5G, 1,800 mAh) & Light Phone III
 - **Target Carrier Path:** Light Service Plan on **Gigs** (MVNO riding **AT&T** MNO; consumer P2P RCS interconnected via Google Jibe Hub under GSMA `TS.43` / `RCC.07` / `RCC.14` / `RCC.16`)
 
@@ -11,7 +11,7 @@
 
 ## 1. Executive Summary
 
-LightOS tools run inside a deliberately hardened sandbox (`light-sdk v0.4.2`): hand-written manifests are forbidden, only 14 non-telephony permissions are allowlisted, `LightSdkPlugin` statically blocks `getSystemService()` and reflection, and `lightbuilder/native.py` fails closed on unallowlisted native `.so` libraries. That sandbox makes **zero-GMS, third-party consumer RCS impossible from user-space alone** because live US MNO/MVNO RCS (Gigs/AT&T) requires:
+LightOS tools run inside a deliberately hardened sandbox (`light-sdk v0.4.7`): hand-written manifests are forbidden, only 14 non-telephony permissions are allowlisted, `LightSdkPlugin` statically blocks `getSystemService()` and reflection, and `lightbuilder/native.py` fails closed on unallowlisted native `.so` libraries. That sandbox makes **zero-GMS, third-party consumer RCS impossible from user-space alone** because live US MNO/MVNO RCS (Gigs/AT&T) requires:
 
 1. **UICC EAP-AKA authentication** (`TelephonyManager.getIccAuthentication`, `USE_ICC_AUTH_WITH_DEVICE_IDENTIFIER`, `signature|appop`),
 2. **Android 14 IMS Single Registration** (`SipDelegateManager` + `ProvisioningManager`, `PERFORM_IMS_SINGLE_REGISTRATION`, `internal|role` requiring `ROLE_SMS`),
@@ -25,7 +25,7 @@ Crucially, `com.lightos` **already runs at `SYSTEM_UID (1000)` + `FLAG_SYSTEM`**
 
 ## 2. How PR-1 Through PR-4 Unlock Native Non-GMS RCS on Light Flip & LP3
 
-All four patches are exported as clean `git format-patch` files in [`patches/`](./patches/) and have been empirically compiled and unit-tested against real `light-sdk v0.4.2` (`f43c5f5`).
+All four patches are exported as clean `git format-patch` files in [`patches/`](./patches/) and have been empirically compiled and unit-tested against real `light-sdk v0.4.7` (`f42dc89`). Additionally, `PR-3` (`0003-pr3`) applies and passes all unit tests **standalone directly onto clean `v0.4.7`** without `PR-1`/`PR-2`, ready for upstream submission once Light green-lights [`lightphone/light-sdk#420`](https://github.com/lightphone/light-sdk/issues/420).
 
 ### 2.1 PR-1: Trust-Gated `rcs-messaging` Capability (`0001-pr1-trust-gated-rcs-messaging-capability.patch`)
 
@@ -58,11 +58,11 @@ All four patches are exported as clean `git format-patch` files in [`patches/`](
 
 ### 2.3 PR-3: UnifiedPush RFC 8291, Offline Local Channel, Cold-Start Context, Doze Hook & Binary Emulator Fix (`0003-pr3-unifiedpush-rfc8291-local-channel-coldstart-context.patch`)
 
-Fixes five platform-wide UnifiedPush defects verified in `light-sdk v0.4.2`:
+Fixes five platform-wide UnifiedPush defects verified in `light-sdk v0.4.7` (`f42dc89`), directly addressing upstream [`lightphone/light-sdk#420`](https://github.com/lightphone/light-sdk/issues/420) (missing `SealedLightContext` on cold-start push wake) and aligning local/emulator push delivery with [`lightphone/light-sdk#243`](https://github.com/lightphone/light-sdk/issues/243) (LightOS cloud push gateway `{}` / `Content-Type` behavior):
 
 1. **RFC 8291 Key Persistence & Binary Compatibility (`LightPushManager.kt`, `LightServerData.kt`):**
    - Completes `// TODO save pubKeySet` by persisting `PUSH_PUB_KEY` (`pubKeySet.pubKey`) and `PUSH_AUTH_SECRET` (`pubKeySet.auth`), clearing stale keys when `pubKeySet == null`, and removing all 4 keys in `clearPushCredentials()`.
-   - Adds `@JvmOverloads` optional `pubKey: String? = null` and `authSecret: String? = null` to `LightServerPushCredentials`, preserving the exact 2-argument `(String, Instant)` JVM constructor for existing `v0.4.2`-compiled tools.
+   - Adds `@JvmOverloads` optional `pubKey: String? = null` and `authSecret: String? = null` to `LightServerPushCredentials`, preserving the exact 2-argument `(String, Instant)` JVM constructor for existing compiled tools.
 2. **Offline `PUSH_CHANNEL_LOCAL` Registration (`LightPushDistributor.kt`):**
    - Bypasses `LightSdkServer.pushEndpointFetcher` when `channel == LightConstants.PUSH_CHANNEL_LOCAL`, synthesizing `"local://$callerPackage/$token"` directly offline so local SIP delegate callbacks register even without internet/cloud push connectivity.
 3. **Android 14 Doze-Safe Broadcast Hook — Public SDK Stub Compatible (`LightSdkServer.kt`, `LightPushDistributor.kt`):**
@@ -81,11 +81,12 @@ Fixes five platform-wide UnifiedPush defects verified in `light-sdk v0.4.2`:
          }.toBundle()
      }
      ```
-4. **Cold-Start `SealedLightContext`, `PUSH_INSTANCE_LOCAL` Routing & Guarded Wakelock (`EntryPoint.kt`, `LightSdkApplication.kt`, `LightPushService.kt`, `sdk/client/src/main/AndroidManifest.xml`):**
+4. **Cold-Start `SealedLightContext` ([`lightphone/light-sdk#420`](https://github.com/lightphone/light-sdk/issues/420)), `PUSH_INSTANCE_LOCAL` Routing & Guarded Wakelock (`EntryPoint.kt`, `LightSdkApplication.kt`, `LightPushService.kt`, `sdk/client/src/main/AndroidManifest.xml`):**
    - Adds backward-compatible default methods on `LightEntryPoint`: `onToolCreate(context, serverData)`, `onPushNotification(context, data)`, and `onLocalMessage(context, data)`.
    - `LightPushService.onMessage(...)` routes both `PUSH_INSTANCE_REMOTE` and `PUSH_INSTANCE_LOCAL` with an application-backed `SealedLightContext(applicationContext)`, a bounded `10_000 ms` coroutine timeout (`withTimeoutOrNull`), and a `try/finally`-guarded `PowerManager.PARTIAL_WAKE_LOCK` (with `<uses-permission android:name="android.permission.WAKE_LOCK" />` declared in `sdk/client/src/main/AndroidManifest.xml`).
-5. **Binary Push Payload Preservation (`EmulatorHttpServer.kt`):**
-   - Replaces `call.receiveText()` / `body.toByteArray()` (which corrupted arbitrary binary bytes with UTF-8 `U+FFFD`) with `call.receive<ByteArray>()` and logs only `body.size` bytes.
+5. **Binary Push Payload Preservation & Gateway Interop (`EmulatorHttpServer.kt`, [`lightphone/light-sdk#243`](https://github.com/lightphone/light-sdk/issues/243)):**
+   - Replaces `call.receiveText()` / `body.toByteArray()` (which corrupted arbitrary binary bytes with UTF-8 `U+FFFD`) with `call.receive<ByteArray>()` and logs only `body.size` bytes, verified under `ContentNegotiation { json() }` for `application/octet-stream`, `application/json`, and omitted `Content-Type`.
+   - **LightOS Cloud Gateway Resilience (`#243`):** Upstream issue [`lightphone/light-sdk#243`](https://github.com/lightphone/light-sdk/issues/243) (closed Oct 2026) documented that LightOS's production cloud push gateway historically treated remote pushes as wake-up-only signals — silently dropping requests carrying a `Content-Type` header (returning HTTP 204) and replacing every delivered payload with `{}`. Accordingly, `light-rcs` treats remote pushes strictly as opaque wake-up tickles (draining the RCS mailbox on wake) and avoids relying on plaintext remote push payloads, while carrier `SipDelegate` callbacks flow over `PUSH_INSTANCE_LOCAL` without traversing the cloud gateway.
 
 ### 2.4 PR-4: Audited Native Rust MLS AAR Allowlist (`0004-pr4-audited-mls-aar-allowlist-option-a.patch`)
 
@@ -166,6 +167,6 @@ GSMA Universal Profile 4.1 introduces an optional HTTP/2 **gRPC transport** alon
 
 ---
 
-## 6. Applying & Empirically Verifying All 4 Patches on `light-sdk v0.4.2`
+## 6. Applying & Empirically Verifying All 4 Patches on `light-sdk v0.4.7`
 
-See [`README.md`](./README.md) for the complete patch index and copy-paste commands to apply all 4 patches cleanly onto unmodified `light-sdk v0.4.2` (`f43c5f5`) via `git am` and execute the full JVM verification suite (`:sdk:shared:test :sdk:server:test :sdk:client:test :plugin:test :sdk:emulator:compileDebugKotlin :sdk:emulator:testDebugUnitTest`).
+See [`README.md`](./README.md) for the complete patch index and copy-paste commands to apply all 4 patches cleanly onto unmodified `light-sdk v0.4.7` (`f42dc89`) via `git am` (or apply `0003-pr3` standalone for [`lightphone/light-sdk#420`](https://github.com/lightphone/light-sdk/issues/420)) and execute the full JVM verification suite (`:plugin:test :sdk:shared:test :sdk:server:test :sdk:client:test :sdk:emulator:compileDebugKotlin :sdk:emulator:testDebugUnitTest`).

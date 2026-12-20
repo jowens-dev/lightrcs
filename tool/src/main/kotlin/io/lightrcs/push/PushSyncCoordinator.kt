@@ -23,6 +23,7 @@ data class PushTickle(
     val hasMsrpPending: Boolean get() = (flags and FLAG_MSRP_PENDING) != 0
     val hasMlsWelcomePending: Boolean get() = (flags and FLAG_MLS_WELCOME_PENDING) != 0
     val hasConfigRefresh: Boolean get() = (flags and FLAG_CONFIG_REFRESH) != 0
+    val isOpaqueWakeup: Boolean get() = version == OPAQUE_WAKEUP_VERSION && macTrunc16.isEmpty()
 
     override fun equals(other: Any?): Boolean =
         other is PushTickle &&
@@ -40,6 +41,7 @@ data class PushTickle(
     }
 
     companion object {
+        const val OPAQUE_WAKEUP_VERSION: Int = 0
         const val FLAG_PAGER_PENDING: Int = 0x01
         const val FLAG_MSRP_PENDING: Int = 0x02
         const val FLAG_MLS_WELCOME_PENDING: Int = 0x04
@@ -54,12 +56,15 @@ sealed interface TickleVerificationResult {
     data class ReplayWindowExceeded(val timestampSec: Long, val skewSec: Long) : TickleVerificationResult
     data object InvalidHmac : TickleVerificationResult
     data object DuplicateReplay : TickleVerificationResult
+    data class RateLimited(val reason: String) : TickleVerificationResult
 }
 
 sealed interface PushHandleResult {
     data class Drained(val messageCount: Int, val tickle: PushTickle) : PushHandleResult
     data class DeferredNotBootstrapped(val tickle: PushTickle) : PushHandleResult
-    data class Rejected(val reason: TickleVerificationResult) : PushHandleResult
+    data class Rejected(val reason: TickleVerificationResult) : PushHandleResult {
+        constructor(reason: String) : this(TickleVerificationResult.RateLimited(reason))
+    }
 }
 
 /** Pure-Kotlin codec & verifier for the 32-char pure-ASCII Base64url push tickle contract (Spec §2.5). */
@@ -241,18 +246,37 @@ class PushSyncCoordinator(
     private val configProvider: suspend () -> RcsProvisioningConfig?,
     private val mailboxDrainer: suspend (RcsProvisioningConfig) -> Int,
     private val replayWindowSec: Long = PushTickleCodec.DEFAULT_REPLAY_WINDOW_SEC,
-    private val clockEpochSec: () -> Long = { System.currentTimeMillis() / 1_000L },
+    private val clockEpochSec: (() -> Long)? = null,
     private val maxReplayCacheSize: Int = 512,
+    private val allowOpaqueEmptyWakeup: Boolean = true,
+    private val minOpaqueWakeupIntervalMs: Long = DEFAULT_MIN_OPAQUE_WAKEUP_INTERVAL_MS,
+    private val clockMs: () -> Long = {
+        clockEpochSec?.invoke()?.times(1_000L) ?: System.currentTimeMillis()
+    },
 ) {
+    init {
+        require(minOpaqueWakeupIntervalMs >= 0L) {
+            "minOpaqueWakeupIntervalMs must be >= 0, got $minOpaqueWakeupIntervalMs"
+        }
+    }
+
     private val syncMutex = Mutex()
     private val replayCacheMutex = Mutex()
     private val seenTickleMacs = LinkedHashMap<String, Long>()
+    private var lastOpaqueWakeupAcceptedMs: Long? = null
 
     suspend fun handlePushPayload(rawPayload: ByteArray): PushHandleResult {
+        // Rate-limited wakeup-only fallback for LightOS production UnifiedPush gateway
+        // (lightphone/light-sdk#243), which strips payloads down to `{}` or empty bytes.
+        // Strictly disjoint from 32-char ASCII Base64url HMAC tickles and carries zero metadata.
+        if (allowOpaqueEmptyWakeup && isOpaqueEmptyWakeup(rawPayload)) {
+            return handleOpaqueEmptyWakeup()
+        }
+
         val secret = secretProvider()
             ?: return PushHandleResult.Rejected(TickleVerificationResult.InvalidHmac)
 
-        val nowSec = clockEpochSec()
+        val nowSec = currentEpochSec()
         val verification = try {
             PushTickleCodec.verify(
                 rawPayload = rawPayload,
@@ -295,6 +319,32 @@ class PushSyncCoordinator(
         }
     }
 
+    private suspend fun handleOpaqueEmptyWakeup(): PushHandleResult = syncMutex.withLock {
+        val nowMs = clockMs()
+        val lastMs = lastOpaqueWakeupAcceptedMs
+        if (lastMs != null && minOpaqueWakeupIntervalMs > 0L) {
+            val elapsedMs = nowMs - lastMs
+            if (elapsedMs in 0L until minOpaqueWakeupIntervalMs) {
+                return@withLock PushHandleResult.Rejected(OPAQUE_WAKEUP_RATE_LIMITED_REASON)
+            }
+        }
+
+        val opaqueTickle = PushTickle(
+            version = PushTickle.OPAQUE_WAKEUP_VERSION,
+            flags = 0,
+            timestampSec = nowMs / 1_000L,
+            macTrunc16 = ByteArray(0),
+        )
+        val config = configProvider()
+            ?: return@withLock PushHandleResult.DeferredNotBootstrapped(opaqueTickle)
+
+        val drainedCount = mailboxDrainer(config)
+        lastOpaqueWakeupAcceptedMs = nowMs
+        PushHandleResult.Drained(messageCount = drainedCount, tickle = opaqueTickle)
+    }
+
+    private fun currentEpochSec(): Long = clockEpochSec?.invoke() ?: (clockMs() / 1_000L)
+
     private fun pruneExpiredReplaysLocked(nowSec: Long) {
         val iter = seenTickleMacs.entries.iterator()
         while (iter.hasNext()) {
@@ -302,6 +352,44 @@ class PushSyncCoordinator(
             if (abs(nowSec - entry.value) > replayWindowSec) {
                 iter.remove()
             }
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MIN_OPAQUE_WAKEUP_INTERVAL_MS: Long = 15_000L
+        const val MAX_OPAQUE_WAKEUP_BYTES: Int = 8
+        const val OPAQUE_WAKEUP_RATE_LIMITED_REASON: String = "Opaque wakeup rate-limited"
+
+        /**
+         * Recognizes ONLY an exact empty payload (`0` bytes) OR ASCII `"{}"` (`0x7b 0x7d`)
+         * optionally surrounded by ASCII whitespace (` `, `\t`, `\r`, `\n`) within [MAX_OPAQUE_WAKEUP_BYTES].
+         * All other payloads (whitespace-only, `{ }`, arbitrary JSON, NUL bytes, binary garbage,
+         * and 32-char tickles) return `false`.
+         */
+        internal fun isOpaqueEmptyWakeup(rawPayload: ByteArray): Boolean {
+            if (rawPayload.isEmpty()) return true
+            if (rawPayload.size > MAX_OPAQUE_WAKEUP_BYTES) return false
+
+            var start = 0
+            var end = rawPayload.size - 1
+            while (start <= end && isAsciiWhitespace(rawPayload[start])) {
+                start++
+            }
+            while (end >= start && isAsciiWhitespace(rawPayload[end])) {
+                end--
+            }
+            return (end - start + 1) == 2 &&
+                rawPayload[start] == '{'.code.toByte() &&
+                rawPayload[end] == '}'.code.toByte()
+        }
+
+        private fun isAsciiWhitespace(b: Byte): Boolean = when (b.toInt() and 0xFF) {
+            0x20, // ' '
+            0x09, // '\t'
+            0x0A, // '\n'
+            0x0D, // '\r'
+            -> true
+            else -> false
         }
     }
 }

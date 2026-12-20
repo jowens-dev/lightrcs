@@ -185,4 +185,233 @@ class PushSyncCoordinatorTest {
         assertIs<PushHandleResult.DeferredNotBootstrapped>(coordinator.handlePushPayload(freshTickle))
         assertEquals(1, drainCalls)
     }
+
+    @Test
+    fun opaqueEmptyAndBraceWakeupsDrainMailboxAndRespectColdStart() = runBlocking {
+        var drainCalls = 0
+        var activeConfig: RcsProvisioningConfig? = null
+        var currentMs = baseNowSec * 1_000L
+
+        val coordinator = PushSyncCoordinator(
+            // Opaque LightOS wakeups carry no HMAC, so they still work even if secret isn't loaded yet
+            secretProvider = { null },
+            configProvider = { activeConfig },
+            mailboxDrainer = {
+                drainCalls++
+                2
+            },
+            allowOpaqueEmptyWakeup = true,
+            minOpaqueWakeupIntervalMs = 15_000L,
+            clockMs = { currentMs },
+        )
+
+        // Cold-start `{}` returns DeferredNotBootstrapped and MUST NOT consume the cooldown window
+        val deferred = assertIs<PushHandleResult.DeferredNotBootstrapped>(
+            coordinator.handlePushPayload("{}".toByteArray(Charsets.US_ASCII)),
+        )
+        assertTrue(deferred.tickle.isOpaqueWakeup)
+        assertEquals(0, deferred.tickle.flags)
+        assertFalse(deferred.tickle.hasMlsWelcomePending)
+        assertFalse(deferred.tickle.hasConfigRefresh)
+        assertEquals(0, drainCalls)
+
+        // Once bootstrapped (even 1s later, < 15s), `{}` immediately drains mailbox
+        activeConfig = sampleConfig()
+        currentMs += 1_000L
+        val braceDrained = assertIs<PushHandleResult.Drained>(
+            coordinator.handlePushPayload("{}".toByteArray(Charsets.US_ASCII)),
+        )
+        assertEquals(2, braceDrained.messageCount)
+        assertTrue(braceDrained.tickle.isOpaqueWakeup)
+        assertEquals(0, braceDrained.tickle.flags)
+        assertTrue(braceDrained.tickle.macTrunc16.isEmpty())
+        assertEquals(1, drainCalls)
+
+        // Exact empty payload ByteArray(0) drains once cooldown has elapsed
+        currentMs += 15_000L
+        val emptyDrained = assertIs<PushHandleResult.Drained>(
+            coordinator.handlePushPayload(ByteArray(0)),
+        )
+        assertEquals(2, emptyDrained.messageCount)
+        assertTrue(emptyDrained.tickle.isOpaqueWakeup)
+        assertEquals(0, emptyDrained.tickle.flags)
+        assertEquals(2, drainCalls)
+
+        // Trimmed ASCII `{}` surrounded by ASCII whitespace (<= 8 bytes) drains once cooldown elapses
+        currentMs += 15_000L
+        val paddedDrained = assertIs<PushHandleResult.Drained>(
+            coordinator.handlePushPayload(" \r\n{}\t ".toByteArray(Charsets.US_ASCII)),
+        )
+        assertEquals(2, paddedDrained.messageCount)
+        assertTrue(paddedDrained.tickle.isOpaqueWakeup)
+        assertEquals(3, drainCalls)
+    }
+
+    @Test
+    fun opaqueWakeupRateLimiterBlocksRapidDuplicatesAndRecoversAfterCooldown() = runBlocking {
+        var drainCalls = 0
+        var currentMs = baseNowSec * 1_000L
+
+        val coordinator = PushSyncCoordinator(
+            secretProvider = { testSecret.copyOf() },
+            configProvider = { sampleConfig() },
+            mailboxDrainer = {
+                drainCalls++
+                1
+            },
+            allowOpaqueEmptyWakeup = true,
+            minOpaqueWakeupIntervalMs = 15_000L,
+            clockMs = { currentMs },
+        )
+
+        // First `{}` succeeds
+        assertIs<PushHandleResult.Drained>(
+            coordinator.handlePushPayload("{}".toByteArray(Charsets.US_ASCII)),
+        )
+        assertEquals(1, drainCalls)
+
+        // Immediate duplicate `{}` is rejected as rate-limited without draining
+        val dupSameMs = assertIs<PushHandleResult.Rejected>(
+            coordinator.handlePushPayload("{}".toByteArray(Charsets.US_ASCII)),
+        )
+        val rl1 = assertIs<TickleVerificationResult.RateLimited>(dupSameMs.reason)
+        assertEquals("Opaque wakeup rate-limited", rl1.reason)
+        assertEquals(1, drainCalls)
+
+        // Empty ByteArray(0) at +14_999ms (just inside cooldown) is also rate-limited
+        currentMs += 14_999L
+        val dupJustBefore = assertIs<PushHandleResult.Rejected>(
+            coordinator.handlePushPayload(ByteArray(0)),
+        )
+        val rl2 = assertIs<TickleVerificationResult.RateLimited>(dupJustBefore.reason)
+        assertEquals("Opaque wakeup rate-limited", rl2.reason)
+        assertEquals(1, drainCalls)
+
+        // Authenticated 32-char HMAC tickle inside opaque cooldown is NOT throttled
+        val signedTickle = PushTickleCodec.encodeBytes(
+            secret = testSecret,
+            timestampSec = currentMs / 1_000L,
+            flags = PushTickle.FLAG_MSRP_PENDING,
+        )
+        val signedResult = assertIs<PushHandleResult.Drained>(
+            coordinator.handlePushPayload(signedTickle),
+        )
+        assertFalse(signedResult.tickle.isOpaqueWakeup)
+        assertTrue(signedResult.tickle.hasMsrpPending)
+        assertEquals(2, drainCalls)
+
+        // Advancing 1ms more reaches exact +15_000ms cooldown boundary -> `{}` succeeds again
+        currentMs += 1L
+        assertIs<PushHandleResult.Drained>(
+            coordinator.handlePushPayload("{}".toByteArray(Charsets.US_ASCII)),
+        )
+        assertEquals(3, drainCalls)
+
+        // Another duplicate right after the new drain is rate-limited again
+        currentMs += 1_000L
+        val dupAfterReset = assertIs<PushHandleResult.Rejected>(
+            coordinator.handlePushPayload("{}".toByteArray(Charsets.US_ASCII)),
+        )
+        assertIs<TickleVerificationResult.RateLimited>(dupAfterReset.reason)
+        assertEquals(3, drainCalls)
+    }
+
+    @Test
+    fun opaqueWakeupDisabledRejectsBraceAndEmptyPayloads() = runBlocking {
+        var drainCalls = 0
+        val currentMs = baseNowSec * 1_000L
+
+        val coordinator = PushSyncCoordinator(
+            secretProvider = { testSecret.copyOf() },
+            configProvider = { sampleConfig() },
+            mailboxDrainer = {
+                drainCalls++
+                1
+            },
+            allowOpaqueEmptyWakeup = false,
+            minOpaqueWakeupIntervalMs = 15_000L,
+            clockMs = { currentMs },
+        )
+
+        for (opaque in listOf(
+            "{}".toByteArray(Charsets.US_ASCII),
+            ByteArray(0),
+            " {} ".toByteArray(Charsets.US_ASCII),
+        )) {
+            val rejected = assertIs<PushHandleResult.Rejected>(coordinator.handlePushPayload(opaque))
+            assertIs<TickleVerificationResult.InvalidFormat>(rejected.reason)
+        }
+        assertEquals(0, drainCalls)
+
+        // Signed 32-char HMAC tickle still succeeds when opaque wakeup is disabled
+        val validTickle = PushTickleCodec.encodeBytes(testSecret, timestampSec = baseNowSec)
+        assertIs<PushHandleResult.Drained>(coordinator.handlePushPayload(validTickle))
+        assertEquals(1, drainCalls)
+    }
+
+    @Test
+    fun opaqueWakeupEnabledStillStrictlyRejectsArbitraryJsonTamperedHmacAndGarbage() = runBlocking {
+        var drainCalls = 0
+        var currentMs = baseNowSec * 1_000L
+
+        val coordinator = PushSyncCoordinator(
+            secretProvider = { testSecret.copyOf() },
+            configProvider = { sampleConfig() },
+            mailboxDrainer = {
+                drainCalls++
+                1
+            },
+            allowOpaqueEmptyWakeup = true,
+            minOpaqueWakeupIntervalMs = 15_000L,
+            clockMs = { currentMs },
+        )
+
+        val invalidFormatPayloads = listOf(
+            "{\"a\":1}".toByteArray(Charsets.UTF_8),
+            "{\"foo\":1}".toByteArray(Charsets.UTF_8),
+            "   ".toByteArray(Charsets.US_ASCII), // whitespace-only non-empty
+            "{ }".toByteArray(Charsets.US_ASCII), // interior whitespace
+            "    {}   ".toByteArray(Charsets.US_ASCII), // 9 bytes (> 8-byte cap)
+            "{}\u0000".toByteArray(Charsets.US_ASCII), // trailing NUL byte
+            "[]".toByteArray(Charsets.US_ASCII),
+            "null".toByteArray(Charsets.US_ASCII),
+            byteArrayOf(0x00, 0xFF.toByte()), // 2-byte binary garbage
+            byteArrayOf(0xDE.toByte(), 0xAD.toByte(), 0xBE.toByte(), 0xEF.toByte()),
+            ByteArray(64) { i -> (i * 7 + 3).toByte() },
+        )
+
+        for (payload in invalidFormatPayloads) {
+            currentMs += 60_000L // advance past cooldown so rejection is never masked by rate limit
+            val rejected = assertIs<PushHandleResult.Rejected>(coordinator.handlePushPayload(payload))
+            assertIs<TickleVerificationResult.InvalidFormat>(
+                rejected.reason,
+                "Expected InvalidFormat for payload of size ${payload.size}",
+            )
+        }
+
+        // Tampered 32-char HMAC tickle is still strictly rejected
+        currentMs += 60_000L
+        val validWire = PushTickleCodec.encodeBytes(testSecret, timestampSec = currentMs / 1_000L)
+        val rawFrame = Base64.getUrlDecoder().decode(validWire)
+        rawFrame[rawFrame.lastIndex] = (rawFrame[rawFrame.lastIndex].toInt() xor 0xFF).toByte()
+        val tamperedWire = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(rawFrame)
+            .toByteArray(Charsets.US_ASCII)
+        val tamperedRejected = assertIs<PushHandleResult.Rejected>(
+            coordinator.handlePushPayload(tamperedWire),
+        )
+        assertIs<TickleVerificationResult.InvalidHmac>(tamperedRejected.reason)
+
+        // Expired 32-char HMAC tickle (> 300s old) is still strictly rejected
+        val expiredWire = PushTickleCodec.encodeBytes(
+            secret = testSecret,
+            timestampSec = (currentMs / 1_000L) - 301L,
+        )
+        val expiredRejected = assertIs<PushHandleResult.Rejected>(
+            coordinator.handlePushPayload(expiredWire),
+        )
+        assertIs<TickleVerificationResult.ReplayWindowExceeded>(expiredRejected.reason)
+
+        assertEquals(0, drainCalls)
+    }
 }
